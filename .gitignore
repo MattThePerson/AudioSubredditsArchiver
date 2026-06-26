@@ -1,0 +1,15 @@
+
+# general
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info
+.venv
+*.exe
+
+# custom
+config.yaml
+CLAUDE.md
+docs/*
