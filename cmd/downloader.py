@@ -1,9 +1,11 @@
 import argparse
 import time
 from datetime import datetime, timezone
+from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 
 from lib import config, cookies, io, media, scraper
+from lib.models import DownloadEntry, Post
 
 # ====================================================================================================
 # Helpers
@@ -15,29 +17,37 @@ def _resolve_sort(args: argparse.Namespace) -> tuple[str, str | None]:
     if args.rising: return 'rising', None
     return 'top', args.top or 'month'
 
-def _process_post(post: dict, data_dir: Path, stats: dict) -> str:
-    """Download media for one post, save files, print progress. Returns media_status."""
-    n = len(post['media_urls'])
-    print(f"[{post['upvotes']:>6} ^] [{n} url{'s' if n != 1 else ' '}] {post['title_raw'][:65]}")
+def _process_post(post: Post, data_dir: Path, stats: dict, jar: MozillaCookieJar | None, skip_comments: bool) -> str:
+    """Download media and fetch comments for one post. Returns media_status."""
+    n = len(post.media_urls)
+    print(f"[{post.upvotes:>6} ^] [{n} url{'s' if n != 1 else ' '}] {post.title_raw[:65]}")
 
-    updated_html, results = media.download_post_media(post, data_dir)
-    post['body_html'] = updated_html
+    results = media.download_post_media(post, data_dir)
     all_ok = True
 
     for r in results:
-        if r['status'] == 'ok':
-            print(f"  + {r['filename'][:70]}  ({r['elapsed']:.1f}s)")
+        if r.status == 'ok':
+            print(f"  + {r.filename[:70]}  ({r.elapsed:.1f}s)")
             stats['media_ok'] += 1
-        elif r['status'] == 'exists':
-            print(f"  = {r['filename'][:70]}  (exists)")
+        elif r.status == 'exists':
+            print(f"  = {r.filename[:70]}  (exists)")
             stats['media_exists'] += 1
         else:
-            print(f"  ! FAILED ({r['elapsed']:.1f}s): {r['error']}")
+            print(f"  ! FAILED ({r.elapsed:.1f}s): {r.error}")
             stats['media_failed'] += 1
             all_ok = False
 
+    comments = None
+    if not skip_comments:
+        try:
+            comments = scraper.fetch_comments(post.post_id, post.subreddit, jar)
+            print(f"  # {len(comments)} comment{'s' if len(comments) != 1 else ''}")
+            time.sleep(1)  # pace Reddit requests
+        except Exception as e:
+            print(f"  ! comments failed: {e}")
+
     io.save_post(post, data_dir)
-    io.save_interact(post, data_dir)
+    io.save_interact(post, data_dir, comments=comments)
     return 'ok' if all_ok else 'failed'
 
 def _print_report(fetched: int, stats: dict, elapsed: float):
@@ -91,13 +101,12 @@ def main(cfg: config.Config, args: argparse.Namespace):
     t_start = time.time()
 
     for post in posts:
-        pid = post['post_id']
-        if pid in downloads:
+        if post.post_id in downloads:
             stats['posts_skipped'] += 1
             continue
 
-        status = _process_post(post, data_dir, stats)
-        downloads[pid] = {'url': post['url'], 'date_downloaded': now, 'media_status': status}
+        status = _process_post(post, data_dir, stats, jar, skip_comments=args.skip_comments)
+        downloads[post.post_id] = DownloadEntry(url=post.url, date_downloaded=now, media_status=status)
         stats['posts_new'] += 1
         print()
 
@@ -130,6 +139,8 @@ if __name__ == "__main__":
     parser.add_argument("--list",         action="store_true",  help="list already-downloaded posts")
     parser.add_argument("--retry-failed", action="store_true",  dest="retry_failed",
                         help="retry posts with failed media downloads")
+    parser.add_argument("--skip-comments", action="store_true", dest="skip_comments",
+                        help="skip comment scraping")
 
     cookies_group = parser.add_mutually_exclusive_group()
     cookies_group.add_argument("--cookies-from-browser", metavar="BROWSER",
