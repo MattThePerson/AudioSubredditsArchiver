@@ -29,13 +29,13 @@ def load_interact(path: Path) -> Interact:
     return Interact.model_validate(raw)
 
 def load_downloads(dir: Path) -> dict[str, DownloadEntry]:
-    raw = read_json(dir / 'data' / 'downloads.json')
+    raw = read_json(dir / 'downloads.json')
     if not isinstance(raw, dict):
         return {}
     return {k: DownloadEntry.model_validate(v) for k, v in raw.items()}
 
 def save_downloads(downloads: dict[str, DownloadEntry], dir: Path):
-    write_json({k: v.model_dump() for k, v in downloads.items()}, dir / 'data' / 'downloads.json')
+    write_json({k: v.model_dump() for k, v in downloads.items()}, dir / 'downloads.json')
 
 def save_post(post: Post, data_dir: Path):
     write_json(post.model_dump(exclude={'upvotes'}), data_dir / 'posts' / f"{post.post_id}.json")

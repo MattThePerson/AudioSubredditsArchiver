@@ -9,7 +9,7 @@ from typing import Literal
 from bs4 import BeautifulSoup
 
 from lib import io
-from lib.models import MediaEntry, MediaResult, Post
+from lib.models import MediaEntry, MediaRef, MediaResult, Post
 
 
 def _ytdlp(args: list[str]) -> subprocess.CompletedProcess:
@@ -67,6 +67,13 @@ def iter_download_post_media(post: Post, data_dir: Path, media_data: dict[str, M
                 for a in soup.select('a.media-link'):
                     if a.get('href') == url:
                         a['data-local-media-src'] = f"media/{filename}"
+
+            post.media.append(MediaRef(
+                url=url,
+                media_id=media_id,
+                filename=filename,
+                audio_title=meta.get('title'),
+            ))
         except Exception as e:
             result.error = str(e)[:120]
 

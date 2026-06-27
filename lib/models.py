@@ -1,6 +1,6 @@
 from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 
 class Comment(BaseModel):
@@ -14,6 +14,13 @@ class Comment(BaseModel):
 Comment.model_rebuild()
 
 
+class MediaRef(BaseModel):
+    url: str
+    media_id: str       # e.g. "soundgasm_abc"
+    filename: str       # e.g. "soundgasm_abc.m4a"
+    audio_title: str | None = None
+
+
 class Post(BaseModel):
     post_id: str
     url: str
@@ -23,8 +30,9 @@ class Post(BaseModel):
     title_raw: str
     flair: str
     body_html: str
-    media_urls: list[str]
-    upvotes: int = 0  # transient: scraped alongside post but stored in Interact, excluded from post.json
+    media_urls: list[str] = Field(default=[], exclude=True)  # scrape-time working list; never serialized
+    media: list[MediaRef] = []      # populated after download; stored in post.json
+    upvotes: int = 0                # transient: scraped alongside post but stored in Interact, excluded from post.json
 
 
 class ParsedPost(BaseModel):
@@ -56,7 +64,7 @@ class PostIndexEntry(BaseModel):
     date_uploaded: str
     title_raw: str
     flair: str
-    media_urls: list[str]
+    media: list[MediaRef] = []
     title: str
     category: str
     tags: list[str]

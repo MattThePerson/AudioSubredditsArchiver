@@ -8,7 +8,15 @@ from pathlib import Path
 from typing import Literal
 
 from lib import config, cookies, env, io, media, scraper
-from lib.models import Comment, DownloadEntry, MediaEntry, MediaResult, Post, PostIndexEntry
+from lib.models import (
+    Comment,
+    DownloadEntry,
+    MediaEntry,
+    MediaRef,
+    MediaResult,
+    Post,
+    PostIndexEntry,
+)
 
 _RESET = '\033[0m'
 _BLUE  = '\033[94m'
@@ -27,6 +35,12 @@ def _rebuild_posts_index(data_dir: Path):
     if not posts_dir.exists():
         print("  no posts directory found")
         return
+    media_data = io.load_media_data(data_dir)
+    # URL → MediaRef mapping for reconstructing old-format post files (which store media_urls not media)
+    url_to_ref = {
+        e.url: MediaRef(url=e.url, media_id=mid, filename=e.filename, audio_title=e.title)
+        for mid, e in media_data.items()
+    }
     index = {}
     count = 0
     for post_file in posts_dir.glob('*.json'):
@@ -37,6 +51,8 @@ def _rebuild_posts_index(data_dir: Path):
             continue
         interact = io.load_interact(posts_dir / f"{post.post_id}-interact.json")
         parsed = scraper.parse_title(post.title_raw)
+        # post.media is populated in new-format files; reconstruct from url_to_ref for old-format files
+        media = post.media or [url_to_ref[u] for u in post.media_urls if u in url_to_ref]
         index[post.post_id] = PostIndexEntry(
             post_id=      post.post_id,
             url=          post.url,
@@ -45,7 +61,7 @@ def _rebuild_posts_index(data_dir: Path):
             date_uploaded=post.date_uploaded,
             title_raw=    post.title_raw,
             flair=        post.flair,
-            media_urls=   post.media_urls,
+            media=        media,
             title=        parsed.title,
             category=     parsed.category,
             tags=         parsed.tags,
@@ -183,7 +199,7 @@ def _process_post(post: Post, data_dir: Path, stats: dict, now: str, index: dict
         date_uploaded=post.date_uploaded,
         title_raw=    post.title_raw,
         flair=        post.flair,
-        media_urls=   post.media_urls,
+        media=        post.media,
         title=        parsed.title,
         category=     parsed.category,
         tags=         parsed.tags,
@@ -214,16 +230,20 @@ def _print_report(fetched: int, stats: dict, elapsed: float):
 # Handle
 # ====================================================================================================
 
-def _scrapePosts(posts, data_dir, jar):
+def _scrapePosts(posts, data_dir, jar, only_list=False, min_sleep=0.05):
     downloads = io.load_downloads(env.DATA_DIR)
     index = io.load_posts_index(data_dir)
     media_data = io.load_media_data(data_dir)
     now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
     stats = {'posts_new': 0, 'posts_updated': 0, 'posts_skipped': 0, 'no_audio': 0, 'media_ok': 0, 'media_exists': 0, 'media_failed': 0}
-    min_sleep = 0.1
 
     for i, post in enumerate(posts, 1):
         _print_header(post, i, len(posts))
+
+        if only_list:
+            _print_status("only listing")
+            time.sleep(min_sleep)
+            continue
 
         if post.post_id in downloads and not args.redo_scraped:
             if args.update:
@@ -281,6 +301,7 @@ def main(cfg: config.Config, args: argparse.Namespace):
     jar = cookies.get_jar(args)
     data_dir = Path(cfg.data_dir)
 
+    # fetch posts
     if args.post:
         print("fetching post...")
         try:
@@ -299,8 +320,13 @@ def main(cfg: config.Config, args: argparse.Namespace):
         print("error: provide a subreddit name/URL or use --post / --list")
         return
 
+    # filter
+    if args.exclude_term:
+        posts = [ p for p in posts if args.exclude_term.lower() not in p.title_raw.lower() ]
+
+    # handle
     t_start = time.time()
-    downloads, index, media_data, stats = _scrapePosts(posts, data_dir, jar)
+    downloads, index, media_data, stats = _scrapePosts(posts, data_dir, jar, only_list=args.only_list)
 
     io.save_downloads(downloads, env.DATA_DIR)
     io.save_posts_index(index, data_dir)
@@ -332,10 +358,12 @@ if __name__ == "__main__":
 
     parser.add_argument("--post",         metavar="ID_OR_URL", help="download a single post")
     parser.add_argument("--list",         action="store_true",  help="list already-downloaded posts")
+    parser.add_argument("--only-list",    action="store_true",  help="Only list fetched posts")
     parser.add_argument("--retry-failed", action="store_true",  dest="retry_failed",
                         help="retry posts with failed media downloads")
     parser.add_argument("--skip-comments", action="store_true", dest="skip_comments",
                         help="skip comment scraping")
+    parser.add_argument("--exclude-term", "-em", help="exclude posts by title")
     parser.add_argument("--update", action="store_true",
                         help="re-fetch interactions (upvotes, comments) for already-scraped posts")
     parser.add_argument("--redo-scraped", action="store_true", dest="redo_scraped",
@@ -344,7 +372,7 @@ if __name__ == "__main__":
                         help="rebuild posts.json index from all individual post files")
 
     cookies_group = parser.add_mutually_exclusive_group()
-    cookies_group.add_argument("--cookies-from-browser", metavar="BROWSER",
+    cookies_group.add_argument("--cookies-from-browser", default="firefox", metavar="BROWSER",
                                 help="load cookies from browser")
     cookies_group.add_argument("--cookies", metavar="FILE",
                                 help="path to a Mozilla-format cookies.txt file")
