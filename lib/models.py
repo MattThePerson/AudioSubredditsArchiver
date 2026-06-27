@@ -76,3 +76,13 @@ class MediaResult(BaseModel):
     filename: str | None = None
     elapsed: float = 0.0
     error: str | None = None
+
+
+class MediaEntry(BaseModel):
+    url: str
+    filename: str
+    date_downloaded: str
+    duration: float | None = None
+    filesize: int | None = None
+    title: str | None = None
+    description: str | None = None

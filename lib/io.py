@@ -2,7 +2,7 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from lib.models import Comment, DownloadEntry, Interact, Post, PostIndexEntry, UserEntry
+from lib.models import Comment, DownloadEntry, Interact, MediaEntry, Post, PostIndexEntry, UserEntry
 
 
 def read_json(path: Path) -> dict | list:
@@ -29,13 +29,13 @@ def load_interact(path: Path) -> Interact:
     return Interact.model_validate(raw)
 
 def load_downloads(data_dir: Path) -> dict[str, DownloadEntry]:
-    raw = read_json(data_dir / 'downloads.json')
+    raw = read_json(data_dir / 'data' / 'downloads.json')
     if not isinstance(raw, dict):
         return {}
     return {k: DownloadEntry.model_validate(v) for k, v in raw.items()}
 
 def save_downloads(downloads: dict[str, DownloadEntry], data_dir: Path):
-    write_json({k: v.model_dump() for k, v in downloads.items()}, data_dir / 'downloads.json')
+    write_json({k: v.model_dump() for k, v in downloads.items()}, data_dir / 'data' / 'downloads.json')
 
 def save_post(post: Post, data_dir: Path):
     write_json(post.model_dump(exclude={'upvotes'}), data_dir / 'posts' / f"{post.post_id}.json")
@@ -57,6 +57,15 @@ def load_posts_index(data_dir: Path) -> dict[str, PostIndexEntry]:
 
 def save_posts_index(index: dict[str, PostIndexEntry], data_dir: Path):
     write_json({k: v.model_dump() for k, v in index.items()}, data_dir / 'posts.json')
+
+def load_media_data(data_dir: Path) -> dict[str, MediaEntry]:
+    raw = read_json(data_dir / 'media' / 'data.json')
+    if not isinstance(raw, dict):
+        return {}
+    return {k: MediaEntry.model_validate(v) for k, v in raw.items()}
+
+def save_media_data(media_data: dict[str, MediaEntry], data_dir: Path):
+    write_json({k: v.model_dump() for k, v in media_data.items()}, data_dir / 'media' / 'data.json')
 
 def save_interact(post: Post, data_dir: Path, comments: list[Comment] | None = None):
     path = data_dir / 'posts' / f"{post.post_id}-interact.json"

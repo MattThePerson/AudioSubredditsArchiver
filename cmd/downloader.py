@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from lib import config, cookies, io, media, scraper
-from lib.models import Comment, DownloadEntry, MediaResult, Post, PostIndexEntry
+from lib.models import Comment, DownloadEntry, MediaEntry, MediaResult, Post, PostIndexEntry
 
 _RESET = '\033[0m'
 _BLUE  = '\033[94m'
@@ -150,11 +150,11 @@ def _fetch_comments(post: Post, jar: MozillaCookieJar | None, skip_comments: boo
         print(f"  {_RED}comments failed: {e}{_RESET}")
         return None
 
-def _process_post(post: Post, data_dir: Path, stats: dict, now: str, index: dict[str, PostIndexEntry], comments: list[Comment] | None) -> Literal['ok', 'failed']:
+def _process_post(post: Post, data_dir: Path, stats: dict, now: str, index: dict[str, PostIndexEntry], comments: list[Comment] | None, media_data: dict[str, MediaEntry]) -> Literal['ok', 'failed']:
     all_ok = True
     pending = False
 
-    for event, data in media.iter_download_post_media(post, data_dir):
+    for event, data in media.iter_download_post_media(post, data_dir, media_data):
         if event == 'pending':
             assert isinstance(data, str)
             _print_pending(data)
@@ -217,6 +217,7 @@ def _print_report(fetched: int, stats: dict, elapsed: float):
 def _scrapePosts(posts, data_dir, jar):
     downloads = io.load_downloads(data_dir)
     index = io.load_posts_index(data_dir)
+    media_data = io.load_media_data(data_dir)
     now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
     stats = {'posts_new': 0, 'posts_updated': 0, 'posts_skipped': 0, 'no_audio': 0, 'media_ok': 0, 'media_exists': 0, 'media_failed': 0}
     min_sleep = 0.1
@@ -252,12 +253,12 @@ def _scrapePosts(posts, data_dir, jar):
         if post.post_id in downloads:
             _print_status("already exists, replacing")
 
-        status = _process_post(post, data_dir, stats, now, index, comments)
+        status = _process_post(post, data_dir, stats, now, index, comments, media_data)
         downloads[post.post_id] = DownloadEntry(url=post.url, date_downloaded=now, media_status=status)
         stats['posts_new'] += 1
         print()
 
-    return downloads, index, stats
+    return downloads, index, media_data, stats
 
 # ====================================================================================================
 # Main
@@ -299,10 +300,11 @@ def main(cfg: config.Config, args: argparse.Namespace):
         return
 
     t_start = time.time()
-    downloads, index, stats = _scrapePosts(posts, data_dir, jar)
+    downloads, index, media_data, stats = _scrapePosts(posts, data_dir, jar)
 
     io.save_downloads(downloads, data_dir)
     io.save_posts_index(index, data_dir)
+    io.save_media_data(media_data, data_dir)
     _print_report(len(posts), stats, time.time() - t_start)
 
 
