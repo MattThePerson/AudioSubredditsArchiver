@@ -11,7 +11,6 @@ from lib import config, cookies, env, io, media, scraper
 from lib.models import (
     Comment,
     DownloadEntry,
-    MediaEntry,
     MediaRef,
     MediaResult,
     Post,
@@ -29,17 +28,31 @@ _SEP   = ' · '
 # Helpers
 # ====================================================================================================
 
+def _download_audio(url: str, data_dir: Path):
+    """Download a single media URL directly into media/ and update media/metadata/."""
+    pending = False
+    for event, data in media.iter_download_url(url, data_dir):
+        if event == 'pending':
+            assert isinstance(data, str)
+            _print_pending(data)
+            pending = True
+        else:
+            assert isinstance(data, MediaResult)
+            _print_result(data, overwrite=pending)
+            pending = False
+    io.build_media_index(data_dir)
+
 def _rebuild_posts_index(data_dir: Path):
     """Rebuild posts.json from scratch by reading all individual post + interact files."""
     posts_dir = data_dir / 'posts'
     if not posts_dir.exists():
         print("  no posts directory found")
         return
-    media_data = io.load_media_data(data_dir)
+    media_index = io.load_media_index(data_dir)
     # URL → MediaRef mapping for reconstructing old-format post files (which store media_urls not media)
     url_to_ref = {
         e.url: MediaRef(url=e.url, media_id=mid, filename=e.filename, audio_title=e.title)
-        for mid, e in media_data.items()
+        for mid, e in media_index.items()
     }
     index = {}
     count = 0
@@ -52,7 +65,7 @@ def _rebuild_posts_index(data_dir: Path):
         interact = io.load_interact(posts_dir / f"{post.post_id}-interact.json")
         parsed = scraper.parse_title(post.title_raw)
         # post.media is populated in new-format files; reconstruct from url_to_ref for old-format files
-        media = post.media or [url_to_ref[u] for u in post.media_urls if u in url_to_ref]
+        post_media = post.media or [url_to_ref[u] for u in post.media_urls if u in url_to_ref]
         index[post.post_id] = PostIndexEntry(
             post_id=      post.post_id,
             url=          post.url,
@@ -61,7 +74,7 @@ def _rebuild_posts_index(data_dir: Path):
             date_uploaded=post.date_uploaded,
             title_raw=    post.title_raw,
             flair=        post.flair,
-            media=        media,
+            media=        post_media,
             title=        parsed.title,
             category=     parsed.category,
             tags=         parsed.tags,
@@ -166,11 +179,11 @@ def _fetch_comments(post: Post, jar: MozillaCookieJar | None, skip_comments: boo
         print(f"  {_RED}comments failed: {e}{_RESET}")
         return None
 
-def _process_post(post: Post, data_dir: Path, stats: dict, now: str, index: dict[str, PostIndexEntry], comments: list[Comment] | None, media_data: dict[str, MediaEntry]) -> Literal['ok', 'failed']:
+def _process_post(post: Post, data_dir: Path, stats: dict, now: str, index: dict[str, PostIndexEntry], comments: list[Comment] | None) -> Literal['ok', 'failed']:
     all_ok = True
     pending = False
 
-    for event, data in media.iter_download_post_media(post, data_dir, media_data):
+    for event, data in media.iter_download_post_media(post, data_dir):
         if event == 'pending':
             assert isinstance(data, str)
             _print_pending(data)
@@ -233,7 +246,6 @@ def _print_report(fetched: int, stats: dict, elapsed: float):
 def _scrapePosts(posts, data_dir, jar, only_list=False, min_sleep=0.05):
     downloads = io.load_downloads(env.DATA_DIR)
     index = io.load_posts_index(data_dir)
-    media_data = io.load_media_data(data_dir)
     now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
     stats = {'posts_new': 0, 'posts_updated': 0, 'posts_skipped': 0, 'no_audio': 0, 'media_ok': 0, 'media_exists': 0, 'media_failed': 0}
 
@@ -273,12 +285,12 @@ def _scrapePosts(posts, data_dir, jar, only_list=False, min_sleep=0.05):
         if post.post_id in downloads:
             _print_status("already exists, replacing")
 
-        status = _process_post(post, data_dir, stats, now, index, comments, media_data)
+        status = _process_post(post, data_dir, stats, now, index, comments)
         downloads[post.post_id] = DownloadEntry(url=post.url, date_downloaded=now, media_status=status)
         stats['posts_new'] += 1
         print()
 
-    return downloads, index, media_data, stats
+    return downloads, index, stats
 
 # ====================================================================================================
 # Main
@@ -288,6 +300,10 @@ def main(cfg: config.Config, args: argparse.Namespace):
     if args.parse_data:
         print("rebuilding posts index...")
         _rebuild_posts_index(Path(cfg.data_dir))
+        return
+
+    if args.download_audio:
+        _download_audio(args.download_audio, Path(cfg.data_dir))
         return
 
     if args.list:
@@ -326,11 +342,11 @@ def main(cfg: config.Config, args: argparse.Namespace):
 
     # handle
     t_start = time.time()
-    downloads, index, media_data, stats = _scrapePosts(posts, data_dir, jar, only_list=args.only_list)
+    downloads, index, stats = _scrapePosts(posts, data_dir, jar, only_list=args.only_list)
 
     io.save_downloads(downloads, env.DATA_DIR)
     io.save_posts_index(index, data_dir)
-    io.save_media_data(media_data, data_dir)
+    io.build_media_index(data_dir)
     _print_report(len(posts), stats, time.time() - t_start)
 
 
@@ -339,13 +355,24 @@ def main(cfg: config.Config, args: argparse.Namespace):
 # ====================================================================================================
 
 WELCOME_MSG = """
-****************************************************
-* Welcome to Audio Subreddit Archiver (Downloader) *
-****************************************************
+
+******************************************************
+*                                                    *
+*  Welcome to Audio Subreddit Archiver (Downloader)  *
+*                                                    *
+******************************************************
+
+quick start:
+    -m cmd.downloader --top all -em "M4F" <subreddit_name>
+    -m cmd.downloader --post <post_id>
+    -m cmd.downloader --download-audio <audiogasm_url>
+
+*************************************************************
+
 """
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=WELCOME_MSG)
+    parser = argparse.ArgumentParser(WELCOME_MSG)
     parser.add_argument("subreddit", nargs='?', help="subreddit name or URL")
 
     parser.add_argument("--top", nargs='?', const='month', default=None,
@@ -356,7 +383,9 @@ if __name__ == "__main__":
     parser.add_argument("--limit",  type=int, default=100, metavar="N",
                         help="max posts to fetch (default 100, max 100)")
 
-    parser.add_argument("--post",         metavar="ID_OR_URL", help="download a single post")
+    parser.add_argument("--post",          metavar="ID_OR_URL", help="download a single post")
+    parser.add_argument("--download-audio", metavar="URL", dest="download_audio",
+                        help="download a single audio URL directly into media/ (no Reddit post needed)")
     parser.add_argument("--list",         action="store_true",  help="list already-downloaded posts")
     parser.add_argument("--only-list",    action="store_true",  help="Only list fetched posts")
     parser.add_argument("--retry-failed", action="store_true",  dest="retry_failed",

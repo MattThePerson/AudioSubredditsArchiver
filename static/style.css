@@ -9,7 +9,7 @@
     --accent-dim: #7a4530;
     --sidebar-w:  240px;
     --topbar-h:   52px;
-    --player-h:   64px;
+    --player-h:   96px;
 }
 
 *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
@@ -127,6 +127,7 @@ button:hover { background: var(--surface); border-color: var(--accent); }
     grid-column: 2;
     grid-row: 2;
     padding: 16px 20px;
+    padding-bottom: 12rem;
     min-width: 0;
     max-width: 56rem;
 }
@@ -297,7 +298,8 @@ button:hover { background: var(--surface); border-color: var(--accent); }
     flex: 1;
     min-height: 0;
     overflow-y: auto;
-    padding: 20px 28px 28px;
+    overflow-x: hidden;
+    padding: 20px 28px 14px;
     display: flex;
     flex-direction: column;
     gap: 20px;
@@ -328,6 +330,7 @@ button:hover { background: var(--surface); border-color: var(--accent); }
 
 .overlay-right {
     overflow-y: auto;
+    overflow-x: hidden;
     padding: 20px;
     display: flex;
     flex-direction: column;
@@ -343,6 +346,8 @@ button:hover { background: var(--surface); border-color: var(--accent); }
     margin-bottom: 10px;
     padding-right: 32px;
 }
+.post-title a { color: inherit; text-decoration: none; }
+.post-title a:hover { color: var(--accent); }
 
 .post-meta {
     display: flex;
@@ -368,6 +373,8 @@ button:hover { background: var(--surface); border-color: var(--accent); }
     padding: 16px;
     line-height: 1.7;
     font-size: 14px;
+    overflow-wrap: break-word;
+    min-width: 0;
 }
 .post-body p { margin-bottom: 10px; }
 .post-body p:last-child { margin-bottom: 0; }
@@ -431,10 +438,11 @@ button:hover { background: var(--surface); border-color: var(--accent); }
 .comments-list  { display: flex; flex-direction: column; gap: 10px; }
 
 .comment {
-    padding: 10px;
+    padding: 10px 1px 4px 0;
     background: var(--surface2);
     border-radius: 4px;
     border: 1px solid var(--border);
+    min-width: 0;
 }
 
 .comment-header {
@@ -446,11 +454,11 @@ button:hover { background: var(--surface); border-color: var(--accent); }
 .comment-author { font-weight: 600; font-size: 13px; color: var(--accent); }
 .comment-score  { font-size: 12px; color: var(--text-muted); }
 
-.comment-body { font-size: 13px; line-height: 1.6; }
+.comment-body { font-size: 13px; line-height: 1.6; overflow-wrap: break-word; }
 .comment-body p { margin-bottom: 6px; }
 .comment-body p:last-child { margin-bottom: 0; }
 
-.comment-replies { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; }
+.comment-replies { margin-top: 8px; display: flex; flex-direction: column; gap: 8px; padding-left: 10px; border-left: 2px solid var(--border); }
 
 /* ── Persistent audio player ────────────────────────────────────────────── */
 
@@ -461,38 +469,98 @@ button:hover { background: var(--surface); border-color: var(--accent); }
     right: 0;
     z-index: 300;
     display: flex;
-    align-items: center;
-    gap: 14px;
-    padding: 10px 20px;
+    flex-direction: column;
+    padding: 0 0 8px;
     height: var(--player-h);
     background: var(--surface);
     border-top: 1px solid var(--border);
 }
 
+.player-top-row {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+    margin-top: 4px;
+    padding: 0 16px;
+}
+
 .player-close {
     flex-shrink: 0;
-    width: 26px;
-    height: 26px;
+    width: 24px;
+    height: 24px;
     padding: 0;
-    font-size: 14px;
+    font-size: 13px;
     border-radius: 50%;
     background: var(--surface2);
 }
 
+.player-play-btn {
+    flex-shrink: 0;
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    font-size: 13px;
+    border-radius: 50%;
+    background: var(--accent-dim);
+    border-color: var(--accent);
+    color: var(--accent);
+}
+.player-play-btn:hover { background: var(--accent); color: #fff; }
+.player-play-btn:disabled { opacity: 0.4; cursor: default; }
+.player-play-btn:disabled:hover { background: var(--accent-dim); color: var(--accent); }
+
 .player-label {
-    flex: 0 1 280px;
+    flex: 1;
     font-size: 13px;
     color: var(--text-muted);
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+    min-width: 0;
 }
 
-#player-audio {
-    flex: 1;
-    height: 36px;
+.player-time {
+    flex-shrink: 0;
+    font-size: 12px;
+    color: var(--text-muted);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.player-volume {
+    flex-shrink: 0;
+    width: 70px;
+    height: 4px;
+    padding: 0;
+    border: none;
+    background: transparent;
     accent-color: var(--accent);
-    min-width: 0;
+    cursor: pointer;
+}
+
+#waveform {
+    flex: 1;
+    min-height: 0;
+    position: relative;
+    cursor: pointer;
+    background: #0a0a0a;
+    overflow: hidden;
+}
+
+#waveform[data-loading] canvas { display: none; }
+
+#waveform[data-loading]::before {
+    content: 'Generating waveform…';
+    position: absolute;
+    top: 50%;
+    left: 50%;
+    transform: translate(-50%, -50%);
+    color: var(--text-muted);
+    font-size: 12px;
+    font-style: italic;
+    white-space: nowrap;
+    pointer-events: none;
 }
 
 /* ── Utility ────────────────────────────────────────────────────────────── */

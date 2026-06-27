@@ -5,6 +5,7 @@ from flask import Flask, jsonify, request, send_from_directory
 
 from lib import config, env, io
 from lib import posts as post_lib
+from lib import waveform as waveform_lib
 from lib.models import UserEntry
 
 cfg = config.getConfig()
@@ -73,10 +74,21 @@ def API_toggle_favourite(post_id):
 
 @app.route('/api/media/<media_id>')
 def API_media_entry(media_id):
-    entry = io.load_media_data(data_dir).get(media_id)
+    entry = io.load_media_entry(media_id, data_dir)
     if entry is None:
         return jsonify({'error': 'not found'}), 404
     return jsonify(entry.model_dump())
+
+
+@app.route('/api/waveform/<media_id>')
+def API_waveform(media_id: str):
+    try:
+        peaks = waveform_lib.get_or_generate(media_id, data_dir)
+    except RuntimeError as e:
+        return jsonify({'error': str(e)}), 500
+    if peaks is None:
+        return jsonify({'error': 'media not found'}), 404
+    return jsonify(peaks)
 
 
 @app.route('/media/<path:filename>')

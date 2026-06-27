@@ -6,6 +6,8 @@ let sortState     = { field: 'date_added', dir: 'desc' };
 let filterOptions = { subreddits: [], categories: [], tags: [], authors: [], flairs: [] };
 let savedScroll   = 0;
 let detailCache   = {};
+let wavesurfer    = null;
+let _waveformAbort = null;
 
 // ── URL / filter sync ─────────────────────────────────────────────────────
 
@@ -55,25 +57,50 @@ function init() {
     overlay.hidden = true;
     overlay.addEventListener('click', e => { if (!e.target.closest('.overlay-inner')) closeOverlay(); });
     document.body.append(overlay, createPlayerEl());
+    initWaveSurfer();
     window.addEventListener('hashchange', onHashChange);
     window.addEventListener('popstate', () => { readFiltersFromUrl(); renderList(); onHashChange(); });
-    window.addEventListener('keydown', e => { if (e.key === 'Escape') closeOverlay(); });
+    window.addEventListener('keydown', e => {
+        if (e.key === 'Escape') { closeOverlay(); return; }
+        if (e.key === ' ') {
+            const inText = ['INPUT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable;
+            if (!inText && !document.getElementById('audio-player').hidden && wavesurfer) {
+                e.preventDefault();
+                wavesurfer.playPause();
+            }
+        }
+    });
+    window.addEventListener('keyup', e => {
+        if (e.key === ' ' && document.activeElement?.tagName === 'BUTTON'
+                && !document.getElementById('audio-player').hidden) {
+            e.preventDefault();
+        }
+    });
+    document.addEventListener('click', e => { if (e.target.tagName === 'BUTTON') e.target.blur(); });
     fetchPosts();
 }
 
 function createPlayerEl() {
     const player  = el('div', { id: 'audio-player' });
     player.hidden = true;
+
     const closeBtn = el('button', { class: 'player-close' }, '×');
-    closeBtn.addEventListener('click', () => {
-        document.getElementById('player-audio').pause();
-        player.hidden = true;
-    });
-    const labelEl = el('span', { id: 'player-label', class: 'player-label' });
-    const audio   = document.createElement('audio');
-    audio.id       = 'player-audio';
-    audio.controls = true;
-    player.append(closeBtn, labelEl, audio);
+    closeBtn.addEventListener('click', () => { wavesurfer?.pause(); player.hidden = true; });
+
+    const playBtn = el('button', { class: 'player-play-btn', id: 'player-play-btn' }, '▶');
+    playBtn.disabled = true;
+    playBtn.addEventListener('click', () => wavesurfer?.playPause());
+
+    const volEl = el('input', { type: 'range', class: 'player-volume', id: 'player-volume', min: '0', max: '1', step: '0.05', value: '1' });
+    volEl.addEventListener('input', () => wavesurfer?.setVolume(parseFloat(volEl.value)));
+
+    const topRow = el('div', { class: 'player-top-row' });
+    topRow.append(
+        closeBtn, playBtn, volEl,
+        el('span', { id: 'player-label', class: 'player-label' }),
+        el('span', { id: 'player-time',  class: 'player-time' }),
+    );
+    player.append(el('div', { id: 'waveform' }), topRow);
     return player;
 }
 
@@ -170,16 +197,39 @@ function closeOverlay() {
 
 function renderList() {
     const lv = document.getElementById('list-view');
-    lv.innerHTML = '';
-    const filtered   = applyFilters(allPosts);
-    const countText  = filtered.length === allPosts.length
+    const filtered  = applyFilters(allPosts);
+    const countText = filtered.length === allPosts.length
         ? `${allPosts.length} posts`
         : `${filtered.length} of ${allPosts.length} posts`;
-    const main = el('div', { class: 'main' });
+
+    let main = lv.querySelector('.main');
+    if (!main) {
+        lv.innerHTML = '';
+        lv.append(renderHeader(), renderSidebar());
+        main = el('div', { class: 'main' });
+        lv.append(main);
+    } else {
+        _syncControls(lv);
+    }
+
+    main.innerHTML = '';
     main.append(el('p', { class: 'count' }, countText));
     if (!filtered.length) main.append(el('p', { class: 'empty-state' }, 'No posts match your filters.'));
     else filtered.forEach(p => main.append(renderCard(p)));
-    lv.append(renderHeader(), renderSidebar(), main);
+}
+
+function _syncControls(lv) {
+    const searchEl = lv.querySelector('.search-input');
+    if (searchEl && document.activeElement !== searchEl) searchEl.value = filterState.search;
+    const sortSel = lv.querySelector('.sort-select');
+    if (sortSel) sortSel.value = sortState.field;
+    const dirBtn = lv.querySelector('.dir-btn');
+    if (dirBtn) dirBtn.textContent = sortState.dir === 'desc' ? '↓' : '↑';
+    for (const sel of lv.querySelectorAll('select[data-filter-key]')) {
+        sel.value = filterState[sel.dataset.filterKey] || '';
+    }
+    const favCheck = lv.querySelector('.fav-toggle input');
+    if (favCheck) favCheck.checked = filterState.favourites;
 }
 
 function renderHeader() {
@@ -224,7 +274,7 @@ function renderSidebar() {
 function makeFilterSelect(labelText, key, options) {
     const group = el('div', { class: 'filter-group' });
     group.append(el('label', {}, labelText));
-    const sel = el('select', {});
+    const sel = el('select', { 'data-filter-key': key });
     sel.append(el('option', { value: '' }, 'All'));
     for (const o of options) {
         const opt = el('option', { value: o }, o);
@@ -291,7 +341,7 @@ function renderCard(post) {
     card.addEventListener('click', () => { location.hash = `#post-${post.post_id}`; });
     const actions = el('div', { class: 'card-actions' });
     if (post.user_favourited) actions.append(el('span', { class: 'fav-dot' }, '♥'));
-    card.append(renderCardMeta(post), el('h2', { class: 'card-title' }, post.title || post.title_raw), renderCardChips(post), renderCardTracks(post), actions);
+    card.append(renderCardMeta(post), el('h2', { class: 'card-title', title: post.title_raw }, post.title || post.title_raw), renderCardChips(post), renderCardTracks(post), actions);
     return card;
 }
 
@@ -353,7 +403,10 @@ function renderPostHeader(post) {
     if (post.category) chips.append(el('span', { class: 'chip chip-cat' }, post.category));
     if (post.flair)    chips.append(el('span', { class: 'chip chip-flair' }, post.flair));
     for (const t of (post.tags || [])) chips.append(el('span', { class: 'chip chip-tag' }, t));
-    header.append(el('h1', { class: 'post-title' }, post.title_raw), meta, chips);
+    const titleEl = el('h1', { class: 'post-title' });
+    const titleLink = el('a', { href: post.url || '#', target: '_blank', title: post.title_raw }, post.title || post.title_raw);
+    titleEl.append(titleLink);
+    header.append(titleEl, meta, chips);
     return header;
 }
 
@@ -499,7 +552,6 @@ function renderComments(comments) {
 
 function renderCommentNode(c, depth) {
     const node = el('div', { class: 'comment' });
-    if (depth > 0) node.style.marginLeft = `${depth * 14}px`;
     const header = el('div', { class: 'comment-header' });
     header.append(
         el('span', { class: 'comment-author' }, c.author || '[deleted]'),
@@ -517,19 +569,84 @@ function renderCommentNode(c, depth) {
     return node;
 }
 
-// ── Audio player ──────────────────────────────────────────────────────────
+// ── WaveSurfer player ─────────────────────────────────────────────────────
+// Tune this: higher = more compression, quieter parts taller
+const WAVEFORM_LOG_FACTOR = 200;
 
-function playTrack(src, label) {
-    console.log(`[playTrack] src="${src}" label="${label}"`);
+function initWaveSurfer() {
+    wavesurfer = WaveSurfer.create({
+        container:     document.getElementById('waveform'),
+        waveColor:     '#3a3a3a',
+        progressColor: '#c0704a',
+        cursorColor:   '#c0704a',
+        cursorWidth:   1,
+        height:        44,
+        barWidth:      2,
+        barGap:        1,
+        barRadius:     2,
+        normalize:     true,
+        interact:      true,
+    });
+    wavesurfer.on('timeupdate', t => {
+        const dur = wavesurfer.getDuration() || 0;
+        document.getElementById('player-time').textContent = `${fmtTime(t)} / ${fmtTime(dur)}`;
+    });
+    wavesurfer.on('play',   () => { document.getElementById('player-play-btn').textContent = '⏸'; });
+    wavesurfer.on('pause',  () => { document.getElementById('player-play-btn').textContent = '▶'; });
+    wavesurfer.on('finish', () => { document.getElementById('player-play-btn').textContent = '▶'; });
+}
+
+function fmtTime(s) {
+    const m   = Math.floor(s / 60);
+    const sec = Math.floor(s % 60).toString().padStart(2, '0');
+    return `${m}:${sec}`;
+}
+
+function mediaIdFromSrc(src) {
+    const filename = decodeURIComponent(new URL(src, location.href).pathname.split('/').pop());
+    return filename.replace(/\.[^.]+$/, '');
+}
+
+async function fetchWaveformPeaks(mediaId, signal) {
+    const r = await fetch(`/api/waveform/${encodeURIComponent(mediaId)}`, { signal });
+    return r.ok ? r.json() : null;
+}
+
+function logScalePeaks(peaks) {
+    const scale = Math.log1p(WAVEFORM_LOG_FACTOR);
+    return peaks.map(v => Math.log1p(v * WAVEFORM_LOG_FACTOR) / scale);
+}
+
+async function playTrack(src, label) {
+    _waveformAbort?.abort();
+    _waveformAbort = new AbortController();
+    const { signal } = _waveformAbort;
+
+    wavesurfer.pause();
+
     const player  = document.getElementById('audio-player');
-    const audio   = document.getElementById('player-audio');
-    const labelEl = document.getElementById('player-label');
+    const playBtn = document.getElementById('player-play-btn');
+    const waveEl  = document.getElementById('waveform');
+    waveEl.querySelectorAll('canvas').forEach(c => c.getContext('2d').clearRect(0, 0, c.width, c.height));
     player.hidden = false;
-    labelEl.textContent = label || '';
-    const resolved = new URL(src, location.href).href;
-    console.log(`[playTrack] resolved="${resolved}" current="${audio.src}" same=${audio.src === resolved}`);
-    if (audio.src !== resolved) audio.src = src;
-    audio.play().catch(err => console.error('[playTrack] play() failed:', err));
+    playBtn.disabled = true;
+    playBtn.textContent = '▶';
+    waveEl.dataset.loading = '1';
+    document.getElementById('player-label').textContent = label || '';
+    document.getElementById('player-time').textContent  = '';
+
+    let peaks = null;
+    try {
+        peaks = await fetchWaveformPeaks(mediaIdFromSrc(src), signal);
+    } catch (e) {
+        if (e.name === 'AbortError') return;
+        console.warn('[waveform] fetch failed:', e);
+    }
+    delete waveEl.dataset.loading;
+
+    await wavesurfer.load(src, peaks ? [logScalePeaks(peaks)] : undefined);
+    playBtn.disabled = false;
+    wavesurfer.play();
 }
 
 // ── API mutations ─────────────────────────────────────────────────────────

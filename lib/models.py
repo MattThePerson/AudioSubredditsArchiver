@@ -82,6 +82,8 @@ class DownloadEntry(BaseModel):
 class MediaResult(BaseModel):
     status: Literal['ok', 'exists', 'failed']
     filename: str | None = None
+    media_id: str | None = None
+    audio_title: str | None = None
     elapsed: float = 0.0
     error: str | None = None
 

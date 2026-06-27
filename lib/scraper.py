@@ -18,6 +18,7 @@ AUDIO_DOMAINS = [
 _COMMENT_URL_RE = re.compile(
     r'https?://(?:' + '|'.join(re.escape(d) for d in AUDIO_DOMAINS) + r')[^\s)\]"\'<>]*'
 )
+_BRACKET_RE = re.compile(r'\[([^\]]+)\]')
 
 def normalise_subreddit(value: str) -> str:
     # accepts slug or any reddit URL
@@ -61,15 +62,16 @@ def fetch_comments(post_id: str, subreddit: str, jar: MozillaCookieJar | None) -
     return [_parse_comment(c['data']) for c in children if c['kind'] == 't1']
 
 def split_raw_title(raw: str) -> tuple[str, str, list[str]]:
-    if not raw.startswith('['):
-        return '', raw, []
-    parts = raw.split('] ', 1)
-    if len(parts) < 2:
-        return '', raw, []
-    category = parts[0].lstrip('[')
-    tag_parts = parts[1].split(' [')
-    title = tag_parts[0]
-    tags = [t.rstrip(']') for t in tag_parts[1:]]
+    matches = list(_BRACKET_RE.finditer(raw))
+    if not matches:
+        return '', raw.strip(), []
+    if raw.startswith('['):
+        category = matches[0].group(1)
+        tags = [m.group(1) for m in matches[1:]]
+    else:
+        category = ''
+        tags = [m.group(1) for m in matches]
+    title = _BRACKET_RE.sub('', raw).strip()
     return category, title, tags
 
 def _extract_body(d: dict) -> tuple[str, list[str]]:

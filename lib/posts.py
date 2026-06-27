@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from lib.io import load_interact, load_media_data, load_post, load_posts_index, load_user
+from lib.io import load_interact, load_media_index, load_post, load_posts_index, load_user
 from lib.models import MediaEntry, MediaRef, PostIndexEntry, UserEntry
 
 
@@ -26,7 +26,7 @@ def _entry_to_dict(entry: PostIndexEntry, user_entry: UserEntry, media_data: dic
 def list_posts(data_dir: Path) -> list[dict]:
     posts_index = load_posts_index(data_dir)
     user        = load_user(data_dir)
-    media_data  = load_media_data(data_dir)
+    media_data  = load_media_index(data_dir)
     results = [
         _entry_to_dict(entry, user.get(post_id, UserEntry()), media_data)
         for post_id, entry in posts_index.items()
@@ -42,7 +42,7 @@ def get_post(post_id: str, data_dir: Path) -> dict | None:
     post       = load_post(data_dir / 'posts' / f"{post_id}.json")
     interact   = load_interact(data_dir / 'posts' / f"{post_id}-interact.json")
     user_entry = load_user(data_dir).get(post_id, UserEntry())
-    media_data = load_media_data(data_dir)
+    media_data = load_media_index(data_dir)
     merged     = _entry_to_dict(entry, user_entry, media_data)
     merged['body_html'] = post.body_html if post else ''
     merged['comments']  = [c.model_dump() for c in interact.comments]

@@ -58,14 +58,34 @@ def load_posts_index(data_dir: Path) -> dict[str, PostIndexEntry]:
 def save_posts_index(index: dict[str, PostIndexEntry], data_dir: Path):
     write_json({k: v.model_dump() for k, v in index.items()}, data_dir / 'posts.json')
 
-def load_media_data(data_dir: Path) -> dict[str, MediaEntry]:
-    raw = read_json(data_dir / 'media' / 'data.json')
+def media_entry_exists(media_id: str, data_dir: Path) -> bool:
+    return (data_dir / 'media' / 'metadata' / f"{media_id}.json").exists()
+
+def save_media_entry(media_id: str, entry: MediaEntry, data_dir: Path):
+    write_json(entry.model_dump(), data_dir / 'media' / 'metadata' / f"{media_id}.json")
+
+def load_media_entry(media_id: str, data_dir: Path) -> MediaEntry | None:
+    raw = read_json(data_dir / 'media' / 'metadata' / f"{media_id}.json")
+    if not isinstance(raw, dict) or not raw:
+        return None
+    return MediaEntry.model_validate(raw)
+
+def build_media_index(data_dir: Path):
+    """Aggregate all media/metadata/<id>.json files into media.json."""
+    metadata_dir = data_dir / 'media' / 'metadata'
+    index = {}
+    for f in sorted(metadata_dir.glob('*.json')):
+        raw = read_json(f)
+        if isinstance(raw, dict) and raw:
+            index[f.stem] = raw
+    write_json(index, data_dir / 'media.json')
+
+def load_media_index(data_dir: Path) -> dict[str, MediaEntry]:
+    """Load the aggregated media.json index."""
+    raw = read_json(data_dir / 'media.json')
     if not isinstance(raw, dict):
         return {}
     return {k: MediaEntry.model_validate(v) for k, v in raw.items()}
-
-def save_media_data(media_data: dict[str, MediaEntry], data_dir: Path):
-    write_json({k: v.model_dump() for k, v in media_data.items()}, data_dir / 'media' / 'data.json')
 
 def save_interact(post: Post, data_dir: Path, comments: list[Comment] | None = None):
     path = data_dir / 'posts' / f"{post.post_id}-interact.json"
