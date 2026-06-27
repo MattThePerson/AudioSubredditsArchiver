@@ -61,6 +61,56 @@ def fetch_comments(post_id: str, subreddit: str, jar: MozillaCookieJar | None) -
     children = data[1]['data']['children']
     return [_parse_comment(c['data']) for c in children if c['kind'] == 't1']
 
+def fetch_archived_post(id_or_url: str, jar: MozillaCookieJar | None=None) -> Post:
+    post_id = _parse_post_id(id_or_url)
+    res = requests.get(
+        "https://api.pullpush.io/reddit/submission/search",
+        params={"ids": post_id},
+        headers={'User-Agent': _UA},
+        timeout=15,
+        cookies=jar,
+    )
+    if res.status_code != 200:
+        raise Exception(f"bad status {res.status_code}")
+    data = res.json().get('data', [])
+    if not data:
+        raise Exception(f"post {post_id} not found in archive")
+    post = _parse_post(data[0])
+    post.source = "ihsoyct.github.io"
+    return post
+
+def fetch_archived_comments(post_id: str, jar: MozillaCookieJar|None = None) -> list[Comment]:
+    res = requests.get(
+        "https://api.pullpush.io/reddit/comment/search",
+        params={"link_id": f"t3_{post_id}", "limit": 100},
+        headers={'User-Agent': _UA},
+        timeout=15,
+        cookies=jar,
+    )
+    if res.status_code != 200:
+        raise Exception(f"bad status {res.status_code}")
+    items = res.json().get('data', [])
+
+    by_id: dict[str, Comment] = {}
+    for d in items:
+        dt = datetime.fromtimestamp(d['created_utc'], tz=timezone.utc)
+        by_id[d['id']] = Comment(
+            id=     d['id'],
+            author= d.get('author', '[deleted]'),
+            body=   d.get('body', ''),
+            score=  d.get('score', 0),
+            date=   dt.strftime('%Y-%m-%d %H:%M'),
+        )
+
+    roots: list[Comment] = []
+    for d in items:
+        parent_id = d.get('parent_id') or ''
+        if parent_id.startswith('t1_') and (parent := by_id.get(parent_id[3:])):
+            parent.replies.append(by_id[d['id']])
+        else:
+            roots.append(by_id[d['id']])
+    return roots
+
 def split_raw_title(raw: str) -> tuple[str, str, list[str]]:
     matches = list(_BRACKET_RE.finditer(raw))
     if not matches:

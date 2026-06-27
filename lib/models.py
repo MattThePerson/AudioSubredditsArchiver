@@ -30,6 +30,7 @@ class Post(BaseModel):
     title_raw: str
     flair: str
     body_html: str
+    source: str = "reddit.com"
     media_urls: list[str] = Field(default=[], exclude=True)  # scrape-time working list; never serialized
     media: list[MediaRef] = []      # populated after download; stored in post.json
     upvotes: int = 0                # transient: scraped alongside post but stored in Interact, excluded from post.json
@@ -71,6 +72,7 @@ class PostIndexEntry(BaseModel):
     date_scraped: str
     date_added: str
     upvotes: int
+    source: str = "reddit.com"
 
 
 class DownloadEntry(BaseModel):
@@ -89,9 +91,9 @@ class MediaResult(BaseModel):
 
 
 class MediaEntry(BaseModel):
-    url: str
-    filename: str
-    date_downloaded: str
+    url: str = ""
+    filename: str = ""
+    date_downloaded: str = ""
     duration: float | None = None
     filesize: int | None = None
     title: str | None = None

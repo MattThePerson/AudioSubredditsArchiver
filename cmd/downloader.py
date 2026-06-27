@@ -81,6 +81,7 @@ def _rebuild_posts_index(data_dir: Path):
             date_scraped= interact.date_scraped,
             date_added=   interact.date_added,
             upvotes=      interact.upvotes,
+            source=       post.source,
         )
         count += 1
     io.save_posts_index(index, data_dir)
@@ -132,6 +133,10 @@ def _print_result(r: MediaResult, overwrite: bool):
     sys.stdout.flush()
 
 def _update_interactions(post: Post, data_dir: Path, stats: dict, jar: MozillaCookieJar | None, skip_comments: bool, index: dict[str, PostIndexEntry]):
+    if post.source != "reddit.com":
+        _print_status("archived post — skipping interaction update")
+        return
+
     existing = io.load_interact(data_dir / 'posts' / f"{post.post_id}-interact.json")
     old_upvotes = existing.upvotes
     old_comment_count = len(existing.comments)
@@ -166,14 +171,17 @@ def _update_interactions(post: Post, data_dir: Path, stats: dict, jar: MozillaCo
     if post.post_id in index:
         index[post.post_id].upvotes = post.upvotes
 
-def _fetch_comments(post: Post, jar: MozillaCookieJar | None, skip_comments: bool) -> list[Comment] | None:
+def _fetch_comments(post: Post, jar: MozillaCookieJar | None, skip_comments: bool, archived: bool = False) -> list[Comment] | None:
     if skip_comments:
         return None
     try:
-        comments = scraper.fetch_comments(post.post_id, post.subreddit, jar)
+        if archived:
+            comments = scraper.fetch_archived_comments(post.post_id, jar)
+        else:
+            comments = scraper.fetch_comments(post.post_id, post.subreddit, jar)
+            time.sleep(1)
         n = len(comments)
         print(f"  scraped {n} comment{'s' if n != 1 else ''}")
-        time.sleep(1)
         return comments
     except Exception as e:
         print(f"  {_RED}comments failed: {e}{_RESET}")
@@ -219,6 +227,7 @@ def _process_post(post: Post, data_dir: Path, stats: dict, now: str, index: dict
         date_scraped= now,
         date_added=   now,
         upvotes=      post.upvotes,
+        source=       post.source,
     )
 
     return 'ok' if all_ok else 'failed'
@@ -243,7 +252,7 @@ def _print_report(fetched: int, stats: dict, elapsed: float):
 # Handle
 # ====================================================================================================
 
-def _scrapePosts(posts, data_dir, jar, only_list=False, min_sleep=0.05):
+def _scrapePosts(posts, data_dir, jar, only_list=False, min_sleep=0.05, archived: bool = False):
     downloads = io.load_downloads(env.DATA_DIR)
     index = io.load_posts_index(data_dir)
     now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
@@ -268,7 +277,7 @@ def _scrapePosts(posts, data_dir, jar, only_list=False, min_sleep=0.05):
             time.sleep(min_sleep)
             continue
 
-        comments = _fetch_comments(post, jar, args.skip_comments)
+        comments = _fetch_comments(post, jar, args.skip_comments, archived)
         if comments:
             extra = [u for u in scraper.extract_comment_media_urls(comments) if u not in post.media_urls]
             if extra:
@@ -318,10 +327,15 @@ def main(cfg: config.Config, args: argparse.Namespace):
     data_dir = Path(cfg.data_dir)
 
     # fetch posts
-    if args.post:
+    if args.post or args.bookmarks_from_browser:
+        if args.post:
+            post_ids = [args.post]
+        elif args.bookmarks_from_browser:
+            post_ids = [] # placeholder
         print("fetching post...")
+        post_fetcher = scraper.fetch_archived_post if args.archived else scraper.fetch_post
         try:
-            posts = [scraper.fetch_post(args.post, jar)]
+            posts = [ post_fetcher(id_or_url, jar) for id_or_url in post_ids ]
         except Exception as e:
             print(f"error: {e}")
             return
@@ -342,7 +356,7 @@ def main(cfg: config.Config, args: argparse.Namespace):
 
     # handle
     t_start = time.time()
-    downloads, index, stats = _scrapePosts(posts, data_dir, jar, only_list=args.only_list)
+    downloads, index, stats = _scrapePosts(posts, data_dir, jar, only_list=args.only_list, archived=args.archived)
 
     io.save_downloads(downloads, env.DATA_DIR)
     io.save_posts_index(index, data_dir)
@@ -384,6 +398,11 @@ if __name__ == "__main__":
                         help="max posts to fetch (default 100, max 100)")
 
     parser.add_argument("--post",          metavar="ID_OR_URL", help="download a single post")
+    parser.add_argument("--bookmarks-from-browser", type=str, help="")
+    parser.add_argument("--browser-profile", default="Default", help="With bookmarks")
+    parser.add_argument("--browser-folder", default="", help="With bookmarks")
+    parser.add_argument("--limit-domains", default="", help="With bookmarks: limit domains of bookmarks")
+
     parser.add_argument("--download-audio", metavar="URL", dest="download_audio",
                         help="download a single audio URL directly into media/ (no Reddit post needed)")
     parser.add_argument("--list",         action="store_true",  help="list already-downloaded posts")
@@ -399,6 +418,8 @@ if __name__ == "__main__":
                         help="re-download already-scraped posts from scratch")
     parser.add_argument("--parse-data", action="store_true", dest="parse_data",
                         help="rebuild posts.json index from all individual post files")
+    parser.add_argument("--archived", action="store_true",
+                        help="fetch post and comments from Pullpush archive instead of live Reddit (use with --post or --from-bookmarks)")
 
     cookies_group = parser.add_mutually_exclusive_group()
     cookies_group.add_argument("--cookies-from-browser", default="firefox", metavar="BROWSER",

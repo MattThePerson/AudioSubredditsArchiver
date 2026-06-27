@@ -1,3 +1,5 @@
+import json
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -14,6 +16,7 @@ app = Flask("Audio Subreddits Archive Viewer", static_folder=str(env.STATIC), st
 
 
 @app.route('/')
+@app.route('/audios/')
 def home():
     return send_from_directory(env.STATIC, 'index.html')
 
@@ -70,6 +73,30 @@ def API_toggle_favourite(post_id):
             entry.date_favourited = now
     io.save_user(user, data_dir)
     return jsonify(_user_response(post_id, user))
+
+
+@app.route('/api/media')
+def API_media_list():
+    index = io.load_media_index(data_dir)
+    return jsonify({k: v.model_dump() for k, v in index.items()})
+
+
+@app.route('/api/media/<media_id>/archive', methods=['POST'])
+def API_archive_media(media_id):
+    data_path = data_dir / 'media' / 'data.json'
+    raw: dict = json.loads(data_path.read_text(encoding='utf-8')) if data_path.exists() else {}
+    entry = raw.pop(media_id, None)
+    if entry is None:
+        return jsonify({'error': 'not found'}), 404
+    filename = entry.get('filename', '')
+    if filename:
+        src = data_dir / 'media' / filename
+        if src.exists():
+            trash = data_dir / '.trash'
+            trash.mkdir(exist_ok=True)
+            shutil.move(str(src), str(trash / filename))
+    data_path.write_text(json.dumps(raw, ensure_ascii=False, indent=2), encoding='utf-8')
+    return jsonify({'ok': True})
 
 
 @app.route('/api/media/<media_id>')

@@ -8,7 +8,7 @@
 /**
  * @typedef {Object} MediaEntry
  * @property {string} url
- * @property {string} filename
+ * @property {string} [filename]
  * @property {string} [date_downloaded]
  * @property {number|null} [duration]
  * @property {number|null} [filesize]
@@ -126,6 +126,16 @@ let playerHistory   = [];
 let historyCursor   = -1;
 /** @type {ReturnType<typeof setTimeout> | null} */
 let _tsSaveTimer    = null;
+/** @type {Record<string, MediaEntry> | null} null = not yet fetched */
+let allMedia        = null;
+/** @type {SortState} */
+let audiosSortState = { field: 'duration', dir: 'desc' };
+/** @type {Record<string, { fav: boolean, tags: string[] }>} */
+let mediaInteract   = {};
+/** @type {{ source: string, tag: string, favourites: boolean, durationMin: string, durationMax: string }} */
+let audiosFilterState   = { source: '', tag: '', favourites: false, durationMin: '', durationMax: '' };
+/** @type {{ sources: string[], tags: string[] }} */
+let audiosFilterOptions = { sources: [], tags: [] };
 
 // ── LocalStorage ──────────────────────────────────────────────────────────
 
@@ -227,7 +237,7 @@ function init() {
     initWaveSurfer();
     syncHistoryButtons();
     window.addEventListener('hashchange', onHashChange);
-    window.addEventListener('popstate', () => { readFiltersFromUrl(); renderList(); onHashChange(); });
+    window.addEventListener('popstate', () => { readFiltersFromUrl(); renderView(); onHashChange(); });
     window.addEventListener('keydown', e => {
         if (e.key === 'Escape') { closeOverlay(); return; }
         const inText     = ['INPUT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable;
@@ -262,6 +272,11 @@ function init() {
         const histBtn = document.getElementById('player-hist-btn');
         if (popup && !popup.hidden && !popup.contains(e.target) && e.target !== histBtn) {
             popup.hidden = true;
+        }
+        const openMenu      = document.querySelector('.audio-card-menu:not([hidden])');
+        const parentMenuBtn = openMenu?.closest('.audio-card')?.querySelector('.audio-card-menu-btn');
+        if (openMenu && !openMenu.contains(/** @type {Node} */ (e.target)) && e.target !== parentMenuBtn) {
+            openMenu.hidden = true;
         }
     });
     fetchPosts();
@@ -327,7 +342,7 @@ async function fetchPosts() {
         allPosts = await res.json();
         console.debug("posts:", allPosts);
         buildFilterOptions();
-        renderList();
+        renderView();
         onHashChange();
         await restoreTrackFromUrl();
     } catch {
@@ -426,6 +441,347 @@ function closeOverlay() {
 
 // ── List view ─────────────────────────────────────────────────────────────
 
+function renderView() {
+    if (location.pathname === '/audios/') renderAudios();
+    else renderList();
+}
+
+async function renderAudios() {
+    const lv = document.getElementById('list-view');
+    let main = lv.querySelector('.main');
+    if (!main || lv.dataset.view !== 'audios') {
+        lv.innerHTML = '';
+        lv.dataset.view = 'audios';
+        lv.append(renderHeader(), renderAudiosSidebar());
+        main = el('div', { class: 'main' });
+        lv.append(main);
+    }
+    if (allMedia === null) {
+        main.innerHTML = '<p class="loading">Loading…</p>';
+        try {
+            const res = await fetch('/api/media');
+            allMedia = await res.json();
+        } catch {
+            if (main.isConnected) main.innerHTML = '<p class="error">Failed to load media.</p>';
+            return;
+        }
+    }
+    if (main.isConnected) renderAudiosList(main);
+}
+
+/** @param {string} url */
+function extractDomain(url) {
+    try { return new URL(url).hostname.replace(/^www\./, ''); }
+    catch { return ''; }
+}
+
+function buildAudiosFilterOptions() {
+    const sources = new Set();
+    const tags    = new Set();
+    for (const entry of Object.values(allMedia || {})) {
+        const d = extractDomain(entry.url || '');
+        if (d) sources.add(d);
+    }
+    for (const i of Object.values(mediaInteract)) {
+        for (const t of i.tags) tags.add(t);
+    }
+    audiosFilterOptions = { sources: [...sources].sort(), tags: [...tags].sort() };
+}
+
+function renderAudiosSidebar() {
+    buildAudiosFilterOptions();
+    const sidebar = el('aside', { class: 'sidebar' });
+    const refresh = () => { const m = document.querySelector('#list-view .main'); if (m) renderAudiosList(m); };
+
+    function grp(lbl, child) {
+        const g = el('div', { class: 'filter-group' });
+        g.append(el('label', {}, lbl), child);
+        return g;
+    }
+    function mkSel(key, opts) {
+        const sel = el('select');
+        sel.append(el('option', { value: '' }, 'All'));
+        for (const o of opts) {
+            const opt = el('option', { value: o }, o);
+            if (audiosFilterState[key] === o) opt.selected = true;
+            sel.append(opt);
+        }
+        sel.addEventListener('change', e => { audiosFilterState[key] = /** @type {HTMLSelectElement} */ (e.target).value; refresh(); });
+        return sel;
+    }
+    function mkRange(minKey, maxKey, toInternal, fromInternal) {
+        const row = el('div', { class: 'range-row' });
+        const lo  = el('input', { type: 'number', class: 'range-input', placeholder: 'Min', min: '0', step: '0.5' });
+        const hi  = el('input', { type: 'number', class: 'range-input', placeholder: 'Max', min: '0', step: '0.5' });
+        if (audiosFilterState[minKey] !== '') lo.value = fromInternal(audiosFilterState[minKey]);
+        if (audiosFilterState[maxKey] !== '') hi.value = fromInternal(audiosFilterState[maxKey]);
+        lo.addEventListener('input', () => { audiosFilterState[minKey] = lo.value !== '' ? toInternal(lo.value) : ''; refresh(); });
+        hi.addEventListener('input', () => { audiosFilterState[maxKey] = hi.value !== '' ? toInternal(hi.value) : ''; refresh(); });
+        row.append(lo, el('span', { class: 'range-sep' }, '–'), hi);
+        return row;
+    }
+
+    const toSec   = v => String(parseFloat(v) * 60);
+    const fromSec = v => String(Math.round(parseFloat(v) / 60 * 10) / 10);
+
+    const favCheck = el('input', { type: 'checkbox' });
+    favCheck.checked = audiosFilterState.favourites;
+    favCheck.addEventListener('change', e => { audiosFilterState.favourites = /** @type {HTMLInputElement} */ (e.target).checked; refresh(); });
+    const favLabel = el('label', { class: 'fav-toggle' });
+    favLabel.append(favCheck, ' Favourites only');
+    const favGroup = el('div', { class: 'filter-group' });
+    favGroup.append(favLabel);
+
+    const resetBtn = el('button', { class: 'reset-btn' }, 'Reset filters');
+    resetBtn.addEventListener('click', () => {
+        audiosFilterState = { source: '', tag: '', favourites: false, durationMin: '', durationMax: '' };
+        document.getElementById('list-view').dataset.view = '';
+        renderAudios();
+    });
+
+    sidebar.append(
+        grp('Source',        mkSel('source', audiosFilterOptions.sources)),
+        grp('Tag',           mkSel('tag',    audiosFilterOptions.tags)),
+        favGroup,
+        grp('Duration (min)', mkRange('durationMin', 'durationMax', toSec, fromSec)),
+        resetBtn,
+    );
+    return sidebar;
+}
+
+function renderAudiosList(main) {
+    const entries   = applyAudiosFilters(Object.entries(allMedia));
+    const total     = Object.keys(allMedia).length;
+    const countText = entries.length === total ? `${total} audios` : `${entries.length} of ${total} audios`;
+    main.innerHTML  = '';
+    main.append(el('p', { class: 'count' }, countText));
+    if (!entries.length) { main.append(el('p', { class: 'empty-state' }, 'No audios match your search.')); return; }
+    for (const [mediaId, entry] of entries) main.append(renderAudioCard(mediaId, entry));
+}
+
+function applyAudiosFilters(entries) {
+    const q = filterState.search.toLowerCase();
+    let out = q
+        ? entries.filter(([, e]) =>
+            (e.title       || '').toLowerCase().includes(q) ||
+            (e.description || '').toLowerCase().includes(q) ||
+            (e.url         || '').toLowerCase().includes(q))
+        : entries.slice();
+
+    if (audiosFilterState.source)
+        out = out.filter(([, e]) => extractDomain(e.url || '') === audiosFilterState.source);
+    if (audiosFilterState.tag)
+        out = out.filter(([id]) => (mediaInteract[id]?.tags || []).includes(audiosFilterState.tag));
+    if (audiosFilterState.favourites)
+        out = out.filter(([id]) => mediaInteract[id]?.fav === true);
+    if (audiosFilterState.durationMin !== '') {
+        const min = parseFloat(audiosFilterState.durationMin);
+        out = out.filter(([, e]) => (e.duration ?? 0) >= min);
+    }
+    if (audiosFilterState.durationMax !== '') {
+        const max = parseFloat(audiosFilterState.durationMax);
+        out = out.filter(([, e]) => (e.duration ?? 0) <= max);
+    }
+    const { field, dir } = audiosSortState;
+    out.sort(([, a], [, b]) => {
+        const av = a[field] ?? '';
+        const bv = b[field] ?? '';
+        if (av < bv) return dir === 'asc' ? -1 : 1;
+        if (av > bv) return dir === 'asc' ?  1 : -1;
+        return 0;
+    });
+    return out;
+}
+
+function renderAudioCard(mediaId, entry) {
+    const card     = el('div', { class: 'audio-card', 'data-media-id': mediaId });
+    const interact = mediaInteract[mediaId] || (mediaInteract[mediaId] = { fav: false, tags: [] });
+    const playFn   = entry.filename ? () => playTrack(rawToSrc(`media/${entry.filename}`), entry.title || mediaId) : null;
+
+    // — top row: play · title · fav · tags · menu ————————————————————————————
+    const topRow  = el('div', { class: 'audio-card-top' });
+    const playBtn = el('button', { class: 'track-btn', title: entry.title || mediaId }, '▶');
+    if (playFn) { playBtn.addEventListener('click', e => { e.stopPropagation(); playFn(); }); }
+    else { playBtn.disabled = true; playBtn.title = 'No local file'; }
+
+    const titleEl = el('span', { class: 'audio-card-title playable' }, entry.title || mediaId);
+    titleEl.addEventListener('click', e => { e.stopPropagation(); openAudioOverlay(mediaId, entry); });
+
+    const favBtn = el('button', { class: 'audio-fav-btn' + (interact.fav ? ' active' : ''), title: 'Favourite' });
+    favBtn.textContent = interact.fav ? '♥' : '♡';
+    favBtn.addEventListener('click', e => {
+        e.stopPropagation();
+        interact.fav = !interact.fav;
+        favBtn.className = 'audio-fav-btn' + (interact.fav ? ' active' : '');
+        favBtn.textContent = interact.fav ? '♥' : '♡';
+    });
+
+    const menu    = renderAudioMenu(mediaId, entry);
+    const menuBtn = el('button', { class: 'audio-card-menu-btn', title: 'More options' }, '···');
+    menuBtn.addEventListener('click', e => { e.stopPropagation(); openAudioMenu(menu, menuBtn); });
+
+    topRow.append(playBtn, titleEl, favBtn, renderAudioTags(mediaId), menuBtn, menu);
+    card.append(topRow);
+
+    // — meta row: source · duration · date ——————————————————————————————————
+    const metaRow = el('div', { class: 'audio-card-meta' });
+    const domain  = extractDomain(entry.url || '');
+    if (domain) {
+        const chip = el('span', { class: 'chip chip-src', title: 'Filter by source' }, domain);
+        chip.addEventListener('click', e => {
+            e.stopPropagation();
+            audiosFilterState.source = domain;
+            const m = document.querySelector('#list-view .main');
+            if (m) renderAudiosList(m);
+        });
+        metaRow.append(chip);
+    }
+    if (entry.duration != null) metaRow.append(el('span', { class: 'audio-meta-item' }, fmtTime(entry.duration)));
+    if (entry.date_downloaded) metaRow.append(el('span', { class: 'audio-meta-item' }, entry.date_downloaded.slice(0, 10)));
+    card.append(metaRow);
+
+    // — URL ——————————————————————————————————————————————————————————————————
+    if (entry.url) {
+        const urlLink = el('a', { class: 'audio-card-url', href: entry.url, target: '_blank', rel: 'noopener' });
+        urlLink.textContent = entry.url;
+        urlLink.addEventListener('click', e => e.stopPropagation());
+        card.append(urlLink);
+    }
+
+    // — Description (collapsed, click to expand) —————————————————————————————
+    if (entry.description) {
+        const desc = el('div', { class: 'audio-card-desc collapsed' });
+        desc.textContent = entry.description;
+        desc.addEventListener('click', e => { e.stopPropagation(); desc.classList.toggle('collapsed'); });
+        card.append(desc);
+    }
+
+    card.addEventListener('click', () => openAudioOverlay(mediaId, entry));
+    return card;
+}
+
+function renderAudioMenu(mediaId, entry) {
+    const menu = el('div', { class: 'audio-card-menu' });
+    menu.hidden = true;
+    if (entry.url) {
+        const srcLink = Object.assign(el('a', { class: 'audio-card-menu-item', href: entry.url, target: '_blank', rel: 'noopener' }), { textContent: '↗ Source' });
+        srcLink.addEventListener('click', e => e.stopPropagation());
+        menu.append(srcLink);
+    }
+    const postsBtn = el('button', { class: 'audio-card-menu-item', title: 'Coming soon' }, 'Posts referenced in');
+    postsBtn.disabled = true;
+    const archiveBtn = el('button', { class: 'audio-card-menu-item audio-card-menu-archive' }, 'Archive');
+    archiveBtn.addEventListener('click', e => { e.stopPropagation(); menu.hidden = true; archiveMedia(mediaId); });
+    menu.append(postsBtn, archiveBtn);
+    return menu;
+}
+
+function openAudioMenu(menu, menuBtn) {
+    document.querySelectorAll('.audio-card-menu:not([hidden])').forEach(m => { if (m !== menu) m.hidden = true; });
+    menu.hidden = !menu.hidden;
+}
+
+function openAudioOverlay(mediaId, entry) {
+    savedScroll = window.scrollY;
+    document.body.classList.add('no-scroll');
+    const overlay = document.getElementById('overlay');
+    overlay.innerHTML = '';
+    overlay.hidden = false;
+    overlay.append(renderAudioOverlay(mediaId, entry));
+}
+
+function renderAudioOverlay(mediaId, entry) {
+    const interact  = mediaInteract[mediaId] || (mediaInteract[mediaId] = { fav: false, tags: [] });
+    const inner     = el('div', { class: 'overlay-inner overlay-inner--audio' });
+    const playFn    = entry.filename ? () => playTrack(rawToSrc(`media/${entry.filename}`), entry.title || mediaId) : null;
+
+    const closeBtn = el('button', { class: 'overlay-close' }, '×');
+    closeBtn.addEventListener('click', closeOverlay);
+    const playBtn = el('button', { class: 'audio-popup-play-btn' }, '▶');
+    if (playFn) playBtn.addEventListener('click', playFn);
+    else { playBtn.disabled = true; playBtn.title = 'No local file'; }
+
+    const popupMenu    = renderAudioMenu(mediaId, entry);
+    const popupMenuBtn = el('button', { class: 'audio-card-menu-btn', title: 'More options' }, '···');
+    popupMenuBtn.addEventListener('click', e => { e.stopPropagation(); openAudioMenu(popupMenu, popupMenuBtn); });
+
+    const header = el('div', { class: 'audio-popup-header' });
+    header.append(closeBtn, playBtn, el('h2', { class: 'audio-popup-title' }, entry.title || mediaId), popupMenuBtn, popupMenu);
+
+    const body    = el('div', { class: 'audio-popup-body' });
+    const metaRow = el('div', { class: 'audio-popup-meta' });
+    const domain  = extractDomain(entry.url || '');
+    if (domain) metaRow.append(el('span', { class: 'chip chip-src' }, domain));
+    if (entry.duration != null) metaRow.append(el('span', { class: 'audio-meta-item' }, fmtTime(entry.duration)));
+    if (entry.filename) {
+        const dot = entry.filename.lastIndexOf('.');
+        const ext = dot >= 0 ? entry.filename.slice(dot + 1) : '';
+        if (ext) metaRow.append(el('span', { class: 'chip chip-filetype' }, ext));
+    }
+    if (entry.filesize != null) metaRow.append(el('span', { class: 'audio-meta-item' }, fmtSize(entry.filesize)));
+    if (entry.date_downloaded) metaRow.append(el('span', { class: 'audio-meta-item' }, entry.date_downloaded.slice(0, 10)));
+    body.append(metaRow, renderAudioPopupFavRow(mediaId, interact));
+    if (entry.description) body.append(Object.assign(el('div', { class: 'audio-popup-desc' }), { textContent: entry.description }));
+
+    const footer   = el('div', { class: 'audio-popup-footer' });
+    const postsBtn = el('button', { class: 'audio-action-btn', title: 'Coming soon' }, 'Posts referenced in');
+    postsBtn.disabled = true;
+    if (entry.url) footer.append(Object.assign(el('a', { class: 'audio-popup-url', href: entry.url, target: '_blank', rel: 'noopener' }), { textContent: entry.url }));
+    if (entry.filename) footer.append(el('div', { class: 'audio-popup-filename' }, entry.filename));
+    footer.append(postsBtn);
+
+    inner.append(header, body, footer);
+    return inner;
+}
+
+function renderAudioPopupFavRow(mediaId, interact) {
+    const row    = el('div', { class: 'audio-popup-fav-row' });
+    const favBtn = el('button', { class: 'audio-fav-btn' + (interact.fav ? ' active' : ''), title: 'Favourite' });
+    favBtn.textContent = interact.fav ? '♥' : '♡';
+    favBtn.addEventListener('click', () => {
+        interact.fav = !interact.fav;
+        favBtn.className = 'audio-fav-btn' + (interact.fav ? ' active' : '');
+        favBtn.textContent = interact.fav ? '♥' : '♡';
+    });
+    row.append(favBtn, renderAudioTags(mediaId));
+    return row;
+}
+
+async function archiveMedia(mediaId) {
+    const res = await fetch(`/api/media/${encodeURIComponent(mediaId)}/archive`, { method: 'POST' });
+    if (!res.ok) { alert('Archive failed.'); return; }
+    delete allMedia[mediaId];
+    const overlay = document.getElementById('overlay');
+    if (!overlay.hidden) { _hideOverlay(); document.body.classList.remove('no-scroll'); }
+    const m = document.querySelector('#list-view .main');
+    if (m) renderAudiosList(m);
+}
+
+function renderAudioTags(mediaId) {
+    const interact = mediaInteract[mediaId] || (mediaInteract[mediaId] = { fav: false, tags: [] });
+    const area     = el('div', { class: 'audio-tags' });
+
+    function refresh() {
+        area.innerHTML = '';
+        for (const t of interact.tags) {
+            const chip = el('span', { class: 'chip chip-utag removable' }, `${t} ×`);
+            chip.addEventListener('click', e => { e.stopPropagation(); interact.tags = interact.tags.filter(x => x !== t); refresh(); });
+            area.append(chip);
+        }
+        const input = el('input', { type: 'text', class: 'tag-input audio-tag-input', placeholder: 'Add tag…' });
+        input.addEventListener('click', e => e.stopPropagation());
+        input.addEventListener('keydown', e => {
+            if (e.key !== 'Enter') return;
+            const tag = input.value.trim();
+            if (tag && !interact.tags.includes(tag)) { interact.tags.push(tag); refresh(); }
+            else input.value = '';
+        });
+        area.append(input);
+    }
+    refresh();
+    return area;
+}
+
 function renderList() {
     const lv = document.getElementById('list-view');
     const filtered  = applyFilters(allPosts);
@@ -434,8 +790,9 @@ function renderList() {
         : `${filtered.length} of ${allPosts.length} posts`;
 
     let main = lv.querySelector('.main');
-    if (!main) {
+    if (!main || lv.dataset.view !== 'home') {
         lv.innerHTML = '';
+        lv.dataset.view = 'home';
         lv.append(renderHeader(), renderSidebar());
         main = el('div', { class: 'main' });
         lv.append(main);
@@ -452,10 +809,11 @@ function renderList() {
 function _syncControls(lv) {
     const searchEl = lv.querySelector('.search-input');
     if (searchEl && document.activeElement !== searchEl) searchEl.value = filterState.search;
+    const curSort = location.pathname === '/audios/' ? audiosSortState : sortState;
     const sortSel = lv.querySelector('.sort-select');
-    if (sortSel) sortSel.value = sortState.field;
+    if (sortSel) sortSel.value = curSort.field;
     const dirBtn = lv.querySelector('.dir-btn');
-    if (dirBtn) dirBtn.textContent = sortState.dir === 'desc' ? '↓' : '↑';
+    if (dirBtn) dirBtn.textContent = curSort.dir === 'desc' ? '↓' : '↑';
     for (const sel of lv.querySelectorAll('select[data-filter-key]')) {
         sel.value = filterState[sel.dataset.filterKey] || '';
     }
@@ -463,24 +821,41 @@ function _syncControls(lv) {
     if (favCheck) favCheck.checked = filterState.favourites;
 }
 
-function renderHeader() {
-    const header = el('div', { class: 'top-bar' });
-    header.append(el('h1', { class: 'site-title' }, 'Audio Archive'));
+function renderNav() {
+    const nav      = el('nav', { class: 'site-nav' });
+    const isAudios = location.pathname === '/audios/';
+    for (const { label, href } of [{ label: 'Home', href: '/' }, { label: 'Audios', href: '/audios/' }]) {
+        const active = href === '/audios/' ? isAudios : !isAudios;
+        const tab = el('a', { href, class: 'nav-tab' + (active ? ' active' : '') }, label);
+        tab.addEventListener('click', e => { e.preventDefault(); history.pushState({}, '', href); renderView(); });
+        nav.append(tab);
+    }
+    return nav;
+}
 
-    const search = el('input', { type: 'text', class: 'search-input', placeholder: 'Search title or author…' });
+function renderHeader() {
+    const header   = el('div', { class: 'top-bar' });
+    const isAudios = location.pathname === '/audios/';
+    const curSort  = isAudios ? audiosSortState : sortState;
+    const sortOpts = isAudios
+        ? [['duration', 'Duration'], ['filesize', 'File size'], ['date_downloaded', 'Date downloaded'], ['title', 'Title']]
+        : [['date_added', 'Date added'], ['date_uploaded', 'Date uploaded'], ['upvotes', 'Upvotes']];
+    header.append(el('h1', { class: 'site-title' }, 'Audio Archive'), renderNav());
+
+    const search = el('input', { type: 'text', class: 'search-input', placeholder: isAudios ? 'Search title, description, url…' : 'Search title or author…' });
     search.value = filterState.search;
-    search.addEventListener('input', e => { filterState.search = e.target.value; replaceFilters(); renderList(); });
+    search.addEventListener('input', e => { filterState.search = e.target.value; replaceFilters(); renderView(); });
 
     const sortSel = el('select', { class: 'sort-select' });
-    for (const [val, lbl] of [['date_added', 'Date added'], ['date_uploaded', 'Date uploaded'], ['upvotes', 'Upvotes']]) {
+    for (const [val, lbl] of sortOpts) {
         const opt = el('option', { value: val }, lbl);
-        if (sortState.field === val) opt.selected = true;
+        if (curSort.field === val) opt.selected = true;
         sortSel.append(opt);
     }
-    sortSel.addEventListener('change', e => { sortState.field = e.target.value; pushFilters(); renderList(); });
+    sortSel.addEventListener('change', e => { curSort.field = e.target.value; if (!isAudios) pushFilters(); renderView(); });
 
-    const dirBtn = el('button', { class: 'dir-btn' }, sortState.dir === 'desc' ? '↓' : '↑');
-    dirBtn.addEventListener('click', () => { sortState.dir = sortState.dir === 'desc' ? 'asc' : 'desc'; pushFilters(); renderList(); });
+    const dirBtn = el('button', { class: 'dir-btn' }, curSort.dir === 'desc' ? '↓' : '↑');
+    dirBtn.addEventListener('click', () => { curSort.dir = curSort.dir === 'desc' ? 'asc' : 'desc'; if (!isAudios) pushFilters(); renderView(); });
 
     const controls = el('div', { class: 'header-controls' });
     controls.append(search, sortSel, dirBtn);
@@ -860,6 +1235,13 @@ function fmtTime(s) {
     const m   = Math.floor(s / 60);
     const sec = Math.floor(s % 60).toString().padStart(2, '0');
     return `${m}:${sec}`;
+}
+
+/** @param {number} bytes */
+function fmtSize(bytes) {
+    if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1)} GB`;
+    if (bytes >= 1e6) return `${(bytes / 1e6).toFixed(1)} MB`;
+    return `${Math.round(bytes / 1e3)} KB`;
 }
 
 /**
