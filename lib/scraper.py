@@ -5,7 +5,7 @@ from http.cookiejar import MozillaCookieJar
 import requests
 from bs4 import BeautifulSoup
 
-from lib.models import Comment, Post
+from lib.models import Comment, Post, ParsedPost
 
 _UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36'
 
@@ -13,10 +13,6 @@ AUDIO_DOMAINS = [
     "soundgasm.net",
     "whyp.it",
 ]
-
-def _has_audio(d: dict) -> bool:
-    text = (d.get('url') or '') + ' ' + (d.get('selftext') or '')
-    return any(domain in text for domain in AUDIO_DOMAINS)
 
 def normalise_subreddit(value: str) -> str:
     # accepts slug or any reddit URL
@@ -35,7 +31,7 @@ def fetch_listing(subreddit: str, sort: str, jar: MozillaCookieJar | None, limit
         raise Exception(f"bad status {res.status_code} for {url}")
     data = res.json()
     children = data['data']['children']
-    return [_parse_post(c['data']) for c in children if _has_audio(c['data'])]
+    return [_parse_post(c['data']) for c in children]
 
 def fetch_comments(post_id: str, subreddit: str, jar: MozillaCookieJar | None) -> list[Comment]:
     url = f"https://old.reddit.com/r/{subreddit}/comments/{post_id}.json"
@@ -78,12 +74,15 @@ def _extract_body(d: dict) -> tuple[str, list[str]]:
                 media_urls.append(href)
     return soup.prettify(), media_urls
 
+def parse_title(title_raw: str) -> ParsedPost:
+    category, title, tags = split_raw_title(title_raw)
+    return ParsedPost(title=title, category=category, tags=tags)
+
 def _parse_post(d: dict) -> Post:
     selftext = d.get('selftext') or ''
     if len(selftext) >= 39000:
         print(f"  warning: post {d['id']} body may be truncated ({len(selftext)} chars)")
 
-    category, title, tags = split_raw_title(d.get('title', ''))
     body_html, media_urls = _extract_body(d)
     dt = datetime.fromtimestamp(d['created_utc'], tz=timezone.utc)
 
@@ -94,9 +93,6 @@ def _parse_post(d: dict) -> Post:
         author=        d.get('author', '[deleted]'),
         date_uploaded= dt.strftime('%Y-%m-%d %H:%M'),
         title_raw=     d.get('title', ''),
-        title=         title,
-        category=      category,
-        tags=          tags,
         flair=         d.get('link_flair_text') or '',
         body_html=     body_html,
         media_urls=    media_urls,

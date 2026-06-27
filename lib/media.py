@@ -23,10 +23,10 @@ def _download(url: str, savepath: Path):
     if r.returncode != 0:
         raise Exception(r.stderr.strip() or "yt-dlp download failed")
 
-def download_post_media(post: Post, data_dir: Path) -> list[MediaResult]:
-    """Download all media for a post. Mutates post.body_html with local src paths."""
+def iter_download_post_media(post: Post, data_dir: Path):
+    """Generator: yields ('pending', filename) before download, ('result', MediaResult) after.
+    Mutates post.body_html with local src paths once the generator is exhausted."""
     soup = BeautifulSoup(post.body_html, 'html.parser') if post.body_html else None
-    results = []
 
     for url in post.media_urls:
         result = MediaResult(status='failed')
@@ -36,25 +36,25 @@ def download_post_media(post: Post, data_dir: Path) -> list[MediaResult]:
             filename = f"{meta['extractor']}_{meta['id']}.{meta['ext']}"
             rel_path = Path("media") / post.post_id / filename
             savepath = data_dir / rel_path
+            result.filename = filename
 
             if savepath.exists():
                 result.status = 'exists'
             else:
+                yield ('pending', filename)
+                t0 = time.time()  # measure only the download, not metadata
                 _download(url, savepath)
                 result.status = 'ok'
 
-            result.filename = filename
             if soup:
                 for a in soup.select('a.media-link'):
                     if a.get('href') == url:
                         a['data-local-media-src'] = rel_path.as_posix()
-
         except Exception as e:
             result.error = str(e)[:120]
 
         result.elapsed = time.time() - t0
-        results.append(result)
+        yield ('result', result)
 
     if soup:
         post.body_html = soup.prettify()
-    return results

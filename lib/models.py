@@ -20,13 +20,17 @@ class Post(BaseModel):
     author: str
     date_uploaded: str
     title_raw: str
-    title: str
-    category: str
-    tags: list[str]
     flair: str
     body_html: str
     media_urls: list[str]
     upvotes: int = 0  # transient: scraped alongside post but stored in Interact, excluded from post.json
+
+
+class ParsedPost(BaseModel):
+    # Intermediate type returned by scraper.parse_title(); folded into PostIndexEntry for storage
+    title: str
+    category: str
+    tags: list[str]
 
 
 class Interact(BaseModel):
@@ -34,8 +38,24 @@ class Interact(BaseModel):
     date_added: str
     upvotes: int
     comments: list[Comment] = []
-    user_tags: list[str] = []
-    user_favourited: bool = False
+
+
+class PostIndexEntry(BaseModel):
+    # Denormalized entry in posts.json: everything needed for list view / filtering
+    post_id: str
+    url: str
+    subreddit: str
+    author: str
+    date_uploaded: str
+    title_raw: str
+    flair: str
+    media_urls: list[str]
+    title: str
+    category: str
+    tags: list[str]
+    date_scraped: str
+    date_added: str
+    upvotes: int
 
 
 class DownloadEntry(BaseModel):
