@@ -3,8 +3,9 @@ from pathlib import Path
 
 from flask import Flask, jsonify, request, send_from_directory
 
-from lib import config, env
-from lib import io, posts as post_lib
+from lib import config, env, io
+from lib import posts as post_lib
+from lib.models import UserEntry
 
 cfg = config.getConfig()
 data_dir = Path(cfg.data_dir)
@@ -35,10 +36,9 @@ def API_add_tag(post_id):
     if not tag:
         return jsonify({'error': 'tag required'}), 400
     user = io.load_user(data_dir)
-    entry = user.setdefault(post_id, {})
-    tags = entry.setdefault('user_tags', [])
-    if tag not in tags:
-        tags.append(tag)
+    entry = user.setdefault(post_id, UserEntry())
+    if tag not in entry.user_tags:
+        entry.user_tags.append(tag)
     io.save_user(user, data_dir)
     return jsonify(_user_response(post_id, user))
 
@@ -49,9 +49,8 @@ def API_remove_tag(post_id):
     if not tag:
         return jsonify({'error': 'tag required'}), 400
     user = io.load_user(data_dir)
-    entry = user.get(post_id, {})
-    entry['user_tags'] = [t for t in entry.get('user_tags', []) if t != tag]
-    user[post_id] = entry
+    entry = user.setdefault(post_id, UserEntry())
+    entry.user_tags = [t for t in entry.user_tags if t != tag]
     io.save_user(user, data_dir)
     return jsonify(_user_response(post_id, user))
 
@@ -59,15 +58,15 @@ def API_remove_tag(post_id):
 @app.route('/api/posts/<post_id>/favourite', methods=['POST'])
 def API_toggle_favourite(post_id):
     user  = io.load_user(data_dir)
-    entry = user.setdefault(post_id, {})
+    entry = user.setdefault(post_id, UserEntry())
     now   = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
-    if entry.get('user_favourited'):
-        entry['user_favourited'] = False
+    if entry.user_favourited:
+        entry.user_favourited = False
         # date_favourited intentionally preserved
     else:
-        entry['user_favourited'] = True
-        if not entry.get('date_favourited'):
-            entry['date_favourited'] = now
+        entry.user_favourited = True
+        if not entry.date_favourited:
+            entry.date_favourited = now
     io.save_user(user, data_dir)
     return jsonify(_user_response(post_id, user))
 
@@ -83,12 +82,12 @@ def API_media(post_id, filename):
     return send_from_directory(str(media_dir), filename)
 
 
-def _user_response(post_id: str, user: dict) -> dict:
-    entry = user.get(post_id, {})
+def _user_response(post_id: str, user: dict[str, UserEntry]) -> dict:
+    entry = user.get(post_id, UserEntry())
     return {
-        'user_tags':       entry.get('user_tags', []),
-        'user_favourited': entry.get('user_favourited', False),
-        'date_favourited': entry.get('date_favourited', None),
+        'user_tags':       entry.user_tags,
+        'user_favourited': entry.user_favourited,
+        'date_favourited': entry.date_favourited,
     }
 
 

@@ -1,4 +1,5 @@
 from typing import Literal
+
 from pydantic import BaseModel
 
 
@@ -34,10 +35,16 @@ class ParsedPost(BaseModel):
 
 
 class Interact(BaseModel):
-    date_scraped: str
-    date_added: str
-    upvotes: int
+    date_scraped: str = ''
+    date_added: str = ''
+    upvotes: int = 0
     comments: list[Comment] = []
+
+
+class UserEntry(BaseModel):
+    user_tags: list[str] = []
+    user_favourited: bool = False
+    date_favourited: str | None = None
 
 
 class PostIndexEntry(BaseModel):

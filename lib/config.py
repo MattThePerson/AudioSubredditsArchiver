@@ -1,7 +1,10 @@
+import sys
+
 import yaml
 from pydantic import BaseModel
 
 from lib import env
+
 
 class Config(BaseModel):
     data_dir: str                           # download dir
@@ -22,10 +25,10 @@ def getConfig(create=False):
             with open(config_file, "w") as f:
                 yaml.safe_dump(data, f, sort_keys=False)
             print("please fill in the data_dir")
-            import sys; sys.exit()
+            sys.exit()
         else:
             raise FileNotFoundError("ERROR: No config.yaml file, please run the downloader")
 
-    with open(str(config_file), "r") as f:
+    with open(str(config_file)) as f:
         raw = yaml.safe_load(f)
     return Config.model_validate(raw)

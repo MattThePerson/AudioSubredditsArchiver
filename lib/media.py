@@ -1,7 +1,9 @@
 import json
 import subprocess
 import time
+from collections.abc import Generator
 from pathlib import Path
+from typing import Literal
 
 from bs4 import BeautifulSoup
 
@@ -23,7 +25,7 @@ def _download(url: str, savepath: Path):
     if r.returncode != 0:
         raise Exception(r.stderr.strip() or "yt-dlp download failed")
 
-def iter_download_post_media(post: Post, data_dir: Path):
+def iter_download_post_media(post: Post, data_dir: Path) -> Generator[tuple[Literal['pending'], str] | tuple[Literal['result'], MediaResult], None, None]:
     """Generator: yields ('pending', filename) before download, ('result', MediaResult) after.
     Mutates post.body_html with local src paths once the generator is exhausted."""
     soup = BeautifulSoup(post.body_html, 'html.parser') if post.body_html else None

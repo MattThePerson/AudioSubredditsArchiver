@@ -5,7 +5,7 @@ from http.cookiejar import MozillaCookieJar
 import requests
 from bs4 import BeautifulSoup
 
-from lib.models import Comment, Post, ParsedPost
+from lib.models import Comment, ParsedPost, Post
 
 _UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/58.0.3029.110 Safari/537.36'
 
@@ -67,7 +67,9 @@ def _extract_body(d: dict) -> tuple[str, list[str]]:
 
     soup = BeautifulSoup(html_module.unescape(raw_html), 'html.parser')
     for a in soup.select('a[href]'):
-        href = a.get('href', '')
+        href = a.get('href') or ''
+        if not isinstance(href, str):
+            continue
         if any(domain in href for domain in AUDIO_DOMAINS):
             a['class'] = 'media-link'
             if href not in media_urls:

@@ -5,9 +5,10 @@ import time
 from datetime import datetime, timezone
 from http.cookiejar import MozillaCookieJar
 from pathlib import Path
+from typing import Literal
 
 from lib import config, cookies, io, media, scraper
-from lib.models import DownloadEntry, Post, PostIndexEntry
+from lib.models import DownloadEntry, MediaResult, Post, PostIndexEntry
 
 _RESET = '\033[0m'
 _BLUE  = '\033[94m'
@@ -31,38 +32,38 @@ def _rebuild_posts_index(data_dir: Path):
     for post_file in posts_dir.glob('*.json'):
         if post_file.stem.endswith('-interact'):
             continue
-        raw = io.read_json(post_file)
-        if not raw or 'title_raw' not in raw:
+        post = io.load_post(post_file)
+        if not post:
             continue
-        post_id = raw.get('post_id', post_file.stem)
-        interact = io.read_json(posts_dir / f"{post_id}-interact.json")
-        if not isinstance(interact, dict):
-            interact = {}
-        parsed = scraper.parse_title(raw['title_raw'])
-        index[post_id] = PostIndexEntry(
-            post_id=      post_id,
-            url=          raw.get('url', ''),
-            subreddit=    raw.get('subreddit', ''),
-            author=       raw.get('author', ''),
-            date_uploaded=raw.get('date_uploaded', ''),
-            title_raw=    raw.get('title_raw', ''),
-            flair=        raw.get('flair', ''),
-            media_urls=   raw.get('media_urls', []),
+        interact = io.load_interact(posts_dir / f"{post.post_id}-interact.json")
+        parsed = scraper.parse_title(post.title_raw)
+        index[post.post_id] = PostIndexEntry(
+            post_id=      post.post_id,
+            url=          post.url,
+            subreddit=    post.subreddit,
+            author=       post.author,
+            date_uploaded=post.date_uploaded,
+            title_raw=    post.title_raw,
+            flair=        post.flair,
+            media_urls=   post.media_urls,
             title=        parsed.title,
             category=     parsed.category,
             tags=         parsed.tags,
-            date_scraped= interact.get('date_scraped', ''),
-            date_added=   interact.get('date_added', ''),
-            upvotes=      interact.get('upvotes', 0),
+            date_scraped= interact.date_scraped,
+            date_added=   interact.date_added,
+            upvotes=      interact.upvotes,
         )
         count += 1
     io.save_posts_index(index, data_dir)
     print(f"  indexed {count} posts -> posts.json")
 
 def _resolve_sort(args: argparse.Namespace) -> tuple[str, str | None]:
-    if args.new:    return 'new', None
-    if args.hot:    return 'hot', None
-    if args.rising: return 'rising', None
+    if args.new:
+        return 'new', None
+    if args.hot:
+        return 'hot', None
+    if args.rising:
+        return 'rising', None
     return 'top', args.top or 'month'
 
 def _trunc(s: str, n: int) -> str:
@@ -88,7 +89,7 @@ def _print_pending(filename: str):
     sys.stdout.write(f"  {_BLUE}{_trunc(filename, 60)}  (downloading...){_RESET}")
     sys.stdout.flush()
 
-def _print_result(r, overwrite: bool):
+def _print_result(r: MediaResult, overwrite: bool):
     name = _trunc(r.filename or '(unknown)', 60)
     if r.status == 'ok':
         sys.stdout.write(f"\r  {_GREEN}{name}  (done in {r.elapsed:.1f}s){_RESET}\033[K\n")
@@ -102,9 +103,9 @@ def _print_result(r, overwrite: bool):
     sys.stdout.flush()
 
 def _update_interactions(post: Post, data_dir: Path, stats: dict, jar: MozillaCookieJar | None, skip_comments: bool, index: dict[str, PostIndexEntry]):
-    existing = io.read_json(data_dir / 'posts' / f"{post.post_id}-interact.json")
-    old_upvotes = existing.get('upvotes', 0)
-    old_comment_count = len(existing.get('comments', []))
+    existing = io.load_interact(data_dir / 'posts' / f"{post.post_id}-interact.json")
+    old_upvotes = existing.upvotes
+    old_comment_count = len(existing.comments)
 
     comments = None
     if not skip_comments:
@@ -136,20 +137,24 @@ def _update_interactions(post: Post, data_dir: Path, stats: dict, jar: MozillaCo
     if post.post_id in index:
         index[post.post_id].upvotes = post.upvotes
 
-def _process_post(post: Post, data_dir: Path, stats: dict, jar: MozillaCookieJar | None, skip_comments: bool, now: str, index: dict[str, PostIndexEntry]) -> str:
+def _process_post(post: Post, data_dir: Path, stats: dict, jar: MozillaCookieJar | None, skip_comments: bool, now: str, index: dict[str, PostIndexEntry]) -> Literal['ok', 'failed']:
     """Download media and fetch comments for one post. Returns media_status."""
     all_ok = True
     pending = False
 
     for event, data in media.iter_download_post_media(post, data_dir):
         if event == 'pending':
+            assert isinstance(data, str)
             _print_pending(data)
             pending = True
         else:
+            assert isinstance(data, MediaResult)
             _print_result(data, overwrite=pending)
             pending = False
-            if data.status == 'ok':       stats['media_ok'] += 1
-            elif data.status == 'exists': stats['media_exists'] += 1
+            if data.status == 'ok':
+                stats['media_ok'] += 1
+            elif data.status == 'exists':
+                stats['media_exists'] += 1
             else:
                 stats['media_failed'] += 1
                 all_ok = False
