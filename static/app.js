@@ -7,16 +7,56 @@ let filterOptions = { subreddits: [], categories: [], tags: [], authors: [], fla
 let savedScroll   = 0;
 let detailCache   = {};
 
+// ── URL / filter sync ─────────────────────────────────────────────────────
+
+function buildFilterUrl() {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries(filterState)) {
+        if (v !== '' && v !== false) p.set(k, String(v));
+    }
+    if (sortState.field !== 'date_added') p.set('sort', sortState.field);
+    if (sortState.dir  !== 'desc')        p.set('dir',  sortState.dir);
+    const qs = p.toString();
+    return (qs ? `?${qs}` : location.pathname) + location.hash;
+}
+
+function pushFilters()    { history.pushState(null,    '', buildFilterUrl()); }
+function replaceFilters() { history.replaceState(null, '', buildFilterUrl()); }
+
+function readFiltersFromUrl() {
+    const p = new URLSearchParams(location.search);
+    filterState.subreddit  = p.get('subreddit')  || '';
+    filterState.category   = p.get('category')   || '';
+    filterState.tag        = p.get('tag')         || '';
+    filterState.author     = p.get('author')      || '';
+    filterState.flair      = p.get('flair')       || '';
+    filterState.favourites = p.get('favourites')  === 'true';
+    filterState.search     = p.get('search')      || '';
+    if (p.has('sort')) sortState.field = p.get('sort');
+    if (p.has('dir'))  sortState.dir   = p.get('dir');
+}
+
+function setFilter(key, value) { filterState[key] = value; pushFilters(); renderList(); }
+
+function fChip(cls, text, key, value, tooltip) {
+    const s = el('span', { class: `chip ${cls}`, title: tooltip });
+    s.textContent = text;
+    s.addEventListener('click', e => { e.stopPropagation(); setFilter(key, value); });
+    return s;
+}
+
 // ── Init ─────────────────────────────────────────────────────────────────
 
 document.addEventListener('DOMContentLoaded', init);
 
 function init() {
+    readFiltersFromUrl();
     const overlay = el('div', { id: 'overlay' });
     overlay.hidden = true;
     overlay.addEventListener('click', e => { if (!e.target.closest('.overlay-inner')) closeOverlay(); });
     document.body.append(overlay, createPlayerEl());
     window.addEventListener('hashchange', onHashChange);
+    window.addEventListener('popstate', () => { readFiltersFromUrl(); renderList(); onHashChange(); });
     window.addEventListener('keydown', e => { if (e.key === 'Escape') closeOverlay(); });
     fetchPosts();
 }
@@ -44,6 +84,7 @@ async function fetchPosts() {
     try {
         const res = await fetch('/api/posts');
         allPosts = await res.json();
+        console.debug("posts:", allPosts);
         buildFilterOptions();
         renderList();
         onHashChange();
@@ -147,7 +188,7 @@ function renderHeader() {
 
     const search = el('input', { type: 'text', class: 'search-input', placeholder: 'Search title or author…' });
     search.value = filterState.search;
-    search.addEventListener('input', e => { filterState.search = e.target.value; renderList(); });
+    search.addEventListener('input', e => { filterState.search = e.target.value; replaceFilters(); renderList(); });
 
     const sortSel = el('select', { class: 'sort-select' });
     for (const [val, lbl] of [['date_added', 'Date added'], ['date_uploaded', 'Date uploaded'], ['upvotes', 'Upvotes']]) {
@@ -155,10 +196,10 @@ function renderHeader() {
         if (sortState.field === val) opt.selected = true;
         sortSel.append(opt);
     }
-    sortSel.addEventListener('change', e => { sortState.field = e.target.value; renderList(); });
+    sortSel.addEventListener('change', e => { sortState.field = e.target.value; pushFilters(); renderList(); });
 
     const dirBtn = el('button', { class: 'dir-btn' }, sortState.dir === 'desc' ? '↓' : '↑');
-    dirBtn.addEventListener('click', () => { sortState.dir = sortState.dir === 'desc' ? 'asc' : 'desc'; renderList(); });
+    dirBtn.addEventListener('click', () => { sortState.dir = sortState.dir === 'desc' ? 'asc' : 'desc'; pushFilters(); renderList(); });
 
     const controls = el('div', { class: 'header-controls' });
     controls.append(search, sortSel, dirBtn);
@@ -190,7 +231,7 @@ function makeFilterSelect(labelText, key, options) {
         if (filterState[key] === o) opt.selected = true;
         sel.append(opt);
     }
-    sel.addEventListener('change', e => { filterState[key] = e.target.value; renderList(); });
+    sel.addEventListener('change', e => { filterState[key] = e.target.value; pushFilters(); renderList(); });
     group.append(sel);
     return group;
 }
@@ -200,7 +241,7 @@ function makeFavFilter() {
     const label = el('label', { class: 'fav-toggle' });
     const check = el('input', { type: 'checkbox' });
     check.checked = filterState.favourites;
-    check.addEventListener('change', e => { filterState.favourites = e.target.checked; renderList(); });
+    check.addEventListener('change', e => { filterState.favourites = e.target.checked; pushFilters(); renderList(); });
     label.append(check, ' Favourites only');
     group.append(label);
     return group;
@@ -210,6 +251,7 @@ function makeResetBtn() {
     const btn = el('button', { class: 'reset-btn' }, 'Reset filters');
     btn.addEventListener('click', () => {
         filterState = { subreddit: '', category: '', tag: '', author: '', flair: '', favourites: false, search: '' };
+        pushFilters();
         renderList();
     });
     return btn;
@@ -217,34 +259,39 @@ function makeResetBtn() {
 
 // ── Card ──────────────────────────────────────────────────────────────────
 
-function renderCard(post) {
-    const card = el('div', { class: 'card', 'data-id': post.post_id });
-    card.addEventListener('click', () => { location.hash = `#post-${post.post_id}`; });
-
+function renderCardMeta(post) {
     const meta = el('div', { class: 'card-meta' });
+    const sub  = el('span', { class: 'chip chip-sub', title: 'Filter by subreddit' }, `r/${post.subreddit || '?'}`);
+    if (post.subreddit) sub.addEventListener('click', e => { e.stopPropagation(); setFilter('subreddit', post.subreddit); });
+    const auth = el('span', { class: 'meta-author', title: 'Filter by author' }, post.author || '');
+    if (post.author) auth.addEventListener('click', e => { e.stopPropagation(); setFilter('author', post.author); });
     meta.append(
-        el('span', {}, `r/${post.subreddit || '?'}`),
+        sub,
         el('span', { class: 'meta-sep' }, '·'),
-        el('span', {}, post.author || ''),
+        auth,
         el('span', { class: 'meta-sep' }, '·'),
-        el('span', { class: 'meta-upvotes' }, `▲ ${(post.upvotes || 0).toLocaleString()}`),
+        el('span', { class: 'meta-upvotes' }, `↑ ${(post.upvotes || 0).toLocaleString()}`),
         el('span', { class: 'meta-sep' }, '·'),
         el('span', {}, (post.date_uploaded || '').slice(0, 10)),
     );
+    return meta;
+}
 
+function renderCardChips(post) {
     const chips = el('div', { class: 'card-chips' });
-    if (post.category) chips.append(el('span', { class: 'chip chip-cat' }, post.category));
-    if (post.flair)    chips.append(el('span', { class: 'chip chip-flair' }, post.flair));
-    for (const t of (post.tags || []))      chips.append(el('span', { class: 'chip chip-tag' }, t));
-    for (const t of (post.user_tags || [])) chips.append(el('span', { class: 'chip chip-utag' }, t));
+    if (post.category) chips.append(fChip('chip-cat',  post.category, 'category', post.category, 'Filter by category'));
+    if (post.flair)    chips.append(fChip('chip-flair', post.flair,    'flair',    post.flair,    'Filter by flair'));
+    for (const t of (post.tags      || [])) chips.append(fChip('chip-tag',  t, 'tag', t, 'Filter by tag'));
+    for (const t of (post.user_tags || [])) chips.append(fChip('chip-utag', t, 'tag', t, 'Filter by tag'));
+    return chips;
+}
 
+function renderCard(post) {
+    const card    = el('div', { class: 'card', 'data-id': post.post_id });
+    card.addEventListener('click', () => { location.hash = `#post-${post.post_id}`; });
     const actions = el('div', { class: 'card-actions' });
     if (post.user_favourited) actions.append(el('span', { class: 'fav-dot' }, '♥'));
-    const playBtn = el('button', { class: 'play-btn' }, '▶');
-    playBtn.addEventListener('click', e => { e.stopPropagation(); playCard(post.post_id); });
-    actions.append(playBtn);
-
-    card.append(meta, el('h2', { class: 'card-title' }, post.title || post.title_raw), chips, actions);
+    card.append(renderCardMeta(post), el('h2', { class: 'card-title' }, post.title || post.title_raw), renderCardChips(post), renderCardTracks(post), actions);
     return card;
 }
 
@@ -281,12 +328,25 @@ function renderOverlay(post) {
 
 function renderPostLeft(post) {
     const col    = el('div', { class: 'overlay-left' });
+    const scroll = el('div', { class: 'overlay-left-scroll' });
+    scroll.append(renderPostTopRow(post), renderPostHeader(post), renderPostBodyHtml(post));
+    col.append(scroll, renderAudioList(post));
+    return col;
+}
+
+function renderPostTopRow(post) {
+    const row = el('div', { class: 'post-top-row' });
+    row.append(renderFavourite(post), renderTags(post));
+    return row;
+}
+
+function renderPostHeader(post) {
     const header = el('div', { class: 'post-header' });
     const meta   = el('div', { class: 'post-meta' });
     meta.append(
         el('a', { class: 'post-author', href: post.url || '#', target: '_blank' }, post.author || ''),
         el('span', {}, `r/${post.subreddit || '?'}`),
-        el('span', {}, `▲ ${(post.upvotes || 0).toLocaleString()}`),
+        el('span', {}, `↑ ${(post.upvotes || 0).toLocaleString()}`),
         el('span', {}, post.date_uploaded || ''),
     );
     const chips = el('div', { class: 'post-chips' });
@@ -294,28 +354,50 @@ function renderPostLeft(post) {
     if (post.flair)    chips.append(el('span', { class: 'chip chip-flair' }, post.flair));
     for (const t of (post.tags || [])) chips.append(el('span', { class: 'chip chip-tag' }, t));
     header.append(el('h1', { class: 'post-title' }, post.title_raw), meta, chips);
-    const tracks = getMediaTracks(post.body_html || '');
-    col.append(header, renderPostBodyHtml(post, tracks), renderAudioList(tracks));
-    return col;
+    return header;
 }
 
 function rawToSrc(raw) {
     return '/' + raw.split('/').map(encodeURIComponent).join('/');
 }
 
-function getMediaTracks(bodyHtml) {
-    const tmp = document.createElement('div');
-    tmp.innerHTML = bodyHtml;
-    const tracks = [...tmp.querySelectorAll('a.media-link[data-local-media-src]')].map(a => {
-        const raw  = a.getAttribute('data-local-media-src');
-        const name = raw.split('/').pop().replace(/^(?:\[.*?\]\s*)+/, '').trim();
-        return { src: rawToSrc(raw), label: name || raw.split('/').pop() };
-    });
-    console.log('[tracks]', tracks.length, 'local tracks found:', tracks.map(t => t.src));
-    return tracks;
+function buildTracks(postId, media) {
+    return Object.entries(media).map(([mid, entry]) => ({
+        src:   rawToSrc(`media/${entry.filename}`),
+        title: entry.title || mid,
+    }));
 }
 
-function renderPostBodyHtml(post, tracks) {
+function makeTrackBtn(track) {
+    const btn = el('button', { class: 'track-btn', title: track.title }, '▶');
+    btn.addEventListener('click', e => { e.stopPropagation(); playTrack(track.src, track.title); });
+    return btn;
+}
+
+function renderCardTracks(post) {
+    const tracks = buildTracks(post.post_id, post.media || {});
+    if (!tracks.length) return el('div', {});
+    const LIMIT   = 6;
+    const section = el('div', { class: 'card-tracks' });
+    const row     = el('div', { class: 'track-row' });
+    tracks.slice(0, LIMIT).forEach(t => row.append(makeTrackBtn(t)));
+    if (tracks.length > LIMIT) {
+        const extra     = tracks.slice(LIMIT);
+        const extraBtns = extra.map(makeTrackBtn);
+        extraBtns.forEach(b => { b.hidden = true; row.append(b); });
+        const expandBtn = el('button', { class: 'track-expand-btn' }, `+${extra.length}`);
+        expandBtn.addEventListener('click', e => {
+            e.stopPropagation();
+            extraBtns.forEach(b => { b.hidden = false; });
+            expandBtn.remove();
+        });
+        row.append(expandBtn);
+    }
+    section.append(el('span', { class: 'track-count' }, String(tracks.length)), row);
+    return section;
+}
+
+function renderPostBodyHtml(post) {
     const container = el('div', { class: 'post-body' });
     container.innerHTML = post.body_html || '';
     const links = container.querySelectorAll('a.media-link');
@@ -337,17 +419,13 @@ function renderPostBodyHtml(post, tracks) {
     return container;
 }
 
-function renderAudioList(tracks) {
+function renderAudioList(post) {
+    const tracks = buildTracks(post.post_id, post.media || {});
     if (!tracks.length) return el('div', {});
     const section = el('div', { class: 'audio-list' });
-    section.append(el('h3', { class: 'audio-list-title' }, 'Audio'));
-    const list = el('div', { class: 'audio-track-list' });
-    for (const t of tracks) {
-        const btn = el('button', { class: 'audio-track-btn' }, `▶  ${t.label}`);
-        btn.addEventListener('click', () => playTrack(t.src, t.label));
-        list.append(btn);
-    }
-    section.append(list);
+    const row     = el('div', { class: 'track-row' });
+    for (const t of tracks) row.append(makeTrackBtn(t));
+    section.append(row);
     return section;
 }
 
@@ -355,7 +433,7 @@ function renderAudioList(tracks) {
 
 function renderPostRight(post) {
     const col = el('div', { class: 'overlay-right' });
-    col.append(renderFavourite(post), renderTags(post), renderComments(post.comments || []));
+    col.append(renderComments(post.comments || []));
     return col;
 }
 
@@ -400,7 +478,7 @@ function renderTags(post) {
         input.value = '';
     });
 
-    div.append(el('label', {}, 'Your tags'), list, input);
+    div.append(list, input);
     return div;
 }
 
@@ -425,7 +503,7 @@ function renderCommentNode(c, depth) {
     const header = el('div', { class: 'comment-header' });
     header.append(
         el('span', { class: 'comment-author' }, c.author || '[deleted]'),
-        el('span', { class: 'comment-score'  }, `▲ ${c.score ?? c.upvotes ?? 0}`),
+        el('span', { class: 'comment-score'  }, `↑ ${c.score ?? c.upvotes ?? 0}`),
     );
     const body = el('div', { class: 'comment-body' });
     if (c.body_html) body.innerHTML = c.body_html;
@@ -452,14 +530,6 @@ function playTrack(src, label) {
     console.log(`[playTrack] resolved="${resolved}" current="${audio.src}" same=${audio.src === resolved}`);
     if (audio.src !== resolved) audio.src = src;
     audio.play().catch(err => console.error('[playTrack] play() failed:', err));
-}
-
-async function playCard(postId) {
-    console.log(`[playCard] postId=${postId}`);
-    const post   = await fetchDetail(postId);
-    const tracks = getMediaTracks(post?.body_html || '');
-    if (tracks.length) playTrack(tracks[0].src, tracks[0].label);
-    else console.warn('[playCard] no tracks found for post', postId);
 }
 
 // ── API mutations ─────────────────────────────────────────────────────────

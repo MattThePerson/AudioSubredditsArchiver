@@ -7,7 +7,7 @@ from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from typing import Literal
 
-from lib import config, cookies, io, media, scraper
+from lib import config, cookies, env, io, media, scraper
 from lib.models import Comment, DownloadEntry, MediaEntry, MediaResult, Post, PostIndexEntry
 
 _RESET = '\033[0m'
@@ -215,7 +215,7 @@ def _print_report(fetched: int, stats: dict, elapsed: float):
 # ====================================================================================================
 
 def _scrapePosts(posts, data_dir, jar):
-    downloads = io.load_downloads(data_dir)
+    downloads = io.load_downloads(env.DATA_DIR)
     index = io.load_posts_index(data_dir)
     media_data = io.load_media_data(data_dir)
     now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
@@ -302,7 +302,7 @@ def main(cfg: config.Config, args: argparse.Namespace):
     t_start = time.time()
     downloads, index, media_data, stats = _scrapePosts(posts, data_dir, jar)
 
-    io.save_downloads(downloads, data_dir)
+    io.save_downloads(downloads, env.DATA_DIR)
     io.save_posts_index(index, data_dir)
     io.save_media_data(media_data, data_dir)
     _print_report(len(posts), stats, time.time() - t_start)

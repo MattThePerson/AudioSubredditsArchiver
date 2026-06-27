@@ -71,15 +71,17 @@ def API_toggle_favourite(post_id):
     return jsonify(_user_response(post_id, user))
 
 
-@app.route('/api/downloads')
-def API_downloads():
-    return jsonify(io.load_downloads(data_dir))
+@app.route('/api/media/<media_id>')
+def API_media_entry(media_id):
+    entry = io.load_media_data(data_dir).get(media_id)
+    if entry is None:
+        return jsonify({'error': 'not found'}), 404
+    return jsonify(entry.model_dump())
 
 
-@app.route('/media/<post_id>/<path:filename>')
-def API_media(post_id, filename):
-    media_dir = data_dir / 'media' / post_id
-    return send_from_directory(str(media_dir), filename)
+@app.route('/media/<path:filename>')
+def API_media(filename):
+    return send_from_directory(str(data_dir / 'media'), filename)
 
 
 def _user_response(post_id: str, user: dict[str, UserEntry]) -> dict:
