@@ -86,9 +86,16 @@
  * @property {() => void} play
  * @property {() => void} playPause
  * @property {() => number} getDuration
+ * @property {() => number} getCurrentTime
+ * @property {(progress: number) => void} seekTo
  * @property {(v: number) => void} setVolume
  * @property {(url: string, peaks?: number[][]) => Promise<void>} load
  * @property {(event: string, cb: Function) => void} on
+ */
+
+/**
+ * A single entry in the player history stored in localStorage.
+ * @typedef {{ mediaId: string, src: string, label: string }} HistoryEntry
  */
 
 // ── State ────────────────────────────────────────────────────────────────
@@ -109,6 +116,63 @@ let detailCache   = {};
 let wavesurfer    = null;
 /** @type {AbortController | null} */
 let _waveformAbort = null;
+/** @type {string | null} src of the currently loaded track */
+let currentTrackSrc = null;
+/** @type {string | null} media_id of the currently loaded track */
+let currentMediaId  = null;
+/** @type {HistoryEntry[]} most-recent-first; persisted to localStorage */
+let playerHistory   = [];
+/** @type {number} index into playerHistory of the track being played; -1 if none */
+let historyCursor   = -1;
+/** @type {ReturnType<typeof setTimeout> | null} */
+let _tsSaveTimer    = null;
+
+// ── LocalStorage ──────────────────────────────────────────────────────────
+
+const LS_HISTORY    = 'playerHistory';
+const LS_TIMESTAMPS = 'trackTimestamps';
+const HISTORY_MAX   = 50;
+
+/** @returns {HistoryEntry[]} */
+function loadHistory() {
+    try { return /** @type {HistoryEntry[]} */ (JSON.parse(localStorage.getItem(LS_HISTORY) || '[]')); }
+    catch { return []; }
+}
+
+function saveHistory() {
+    localStorage.setItem(LS_HISTORY, JSON.stringify(playerHistory));
+}
+
+/**
+ * @param {string} mediaId
+ * @returns {number} seconds
+ */
+function loadTimestamp(mediaId) {
+    try { return Number((JSON.parse(localStorage.getItem(LS_TIMESTAMPS) || '{}'))[mediaId] || 0); }
+    catch { return 0; }
+}
+
+/**
+ * @param {string} mediaId
+ * @param {number} time  seconds
+ */
+function saveTimestamp(mediaId, time) {
+    if (time <= 0) return;
+    try {
+        const data = JSON.parse(localStorage.getItem(LS_TIMESTAMPS) || '{}');
+        data[mediaId] = Math.floor(time);
+        localStorage.setItem(LS_TIMESTAMPS, JSON.stringify(data));
+    } catch {}
+}
+
+/** @param {string} mediaId */
+function clearTimestamp(mediaId) {
+    try {
+        const data = JSON.parse(localStorage.getItem(LS_TIMESTAMPS) || '{}');
+        delete data[mediaId];
+        localStorage.setItem(LS_TIMESTAMPS, JSON.stringify(data));
+    } catch {}
+}
 
 // ── URL / filter sync ─────────────────────────────────────────────────────
 
@@ -119,6 +183,7 @@ function buildFilterUrl() {
     }
     if (sortState.field !== 'date_added') p.set('sort', sortState.field);
     if (sortState.dir  !== 'desc')        p.set('dir',  sortState.dir);
+    if (currentMediaId) p.set('track', currentMediaId);
     const qs = p.toString();
     return (qs ? `?${qs}` : location.pathname) + location.hash;
 }
@@ -153,21 +218,35 @@ function fChip(cls, text, key, value, tooltip) {
 document.addEventListener('DOMContentLoaded', init);
 
 function init() {
+    playerHistory = loadHistory();
     readFiltersFromUrl();
     const overlay = el('div', { id: 'overlay' });
     overlay.hidden = true;
     overlay.addEventListener('click', e => { if (!e.target.closest('.overlay-inner')) closeOverlay(); });
-    document.body.append(overlay, createPlayerEl());
+    document.body.append(overlay, createPlayerEl(), createHistoryPopup());
     initWaveSurfer();
+    syncHistoryButtons();
     window.addEventListener('hashchange', onHashChange);
     window.addEventListener('popstate', () => { readFiltersFromUrl(); renderList(); onHashChange(); });
     window.addEventListener('keydown', e => {
         if (e.key === 'Escape') { closeOverlay(); return; }
-        if (e.key === ' ') {
-            const inText = ['INPUT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable;
-            if (!inText && !document.getElementById('audio-player').hidden && wavesurfer) {
-                e.preventDefault();
-                wavesurfer.playPause();
+        const inText     = ['INPUT', 'TEXTAREA'].includes(e.target.tagName) || e.target.isContentEditable;
+        const playerOpen = !document.getElementById('audio-player').hidden;
+        if (!inText && playerOpen && wavesurfer) {
+            const k = e.key.toLowerCase();
+            if (k === ' ' || k === 's') {
+                e.preventDefault(); wavesurfer.playPause();
+            } else if (k === 'arrowleft' || k === 'a') {
+                e.preventDefault(); seekRelative(e.shiftKey ? -1 : -7);
+            } else if (k === 'arrowright' || k === 'd') {
+                e.preventDefault(); seekRelative(e.shiftKey ? 1 : 7);
+            } else if (k === 'q') {
+                e.preventDefault(); seekRelative(-45);
+            } else if (k === 'e') {
+                e.preventDefault(); seekRelative(45);
+            } else {
+                const n = parseInt(e.key);
+                if (n >= 1 && n <= 4) { e.preventDefault(); wavesurfer.seekTo(n * 0.1); }
             }
         }
     });
@@ -177,7 +256,14 @@ function init() {
             e.preventDefault();
         }
     });
-    document.addEventListener('click', e => { if (e.target.tagName === 'BUTTON') e.target.blur(); });
+    document.addEventListener('click', e => {
+        if (e.target.tagName === 'BUTTON') e.target.blur();
+        const popup   = document.getElementById('player-history-popup');
+        const histBtn = document.getElementById('player-hist-btn');
+        if (popup && !popup.hidden && !popup.contains(e.target) && e.target !== histBtn) {
+            popup.hidden = true;
+        }
+    });
     fetchPosts();
 }
 
@@ -186,7 +272,15 @@ function createPlayerEl() {
     player.hidden = true;
 
     const closeBtn = el('button', { class: 'player-close' }, '×');
-    closeBtn.addEventListener('click', () => { wavesurfer?.pause(); player.hidden = true; });
+    closeBtn.addEventListener('click', () => {
+        if (_tsSaveTimer) { clearTimeout(_tsSaveTimer); _tsSaveTimer = null; }
+        if (currentMediaId) saveTimestamp(currentMediaId, wavesurfer?.getCurrentTime() || 0);
+        wavesurfer?.pause();
+        currentTrackSrc = null;
+        currentMediaId  = null;
+        replaceFilters();
+        player.hidden = true;
+    });
 
     const playBtn = el('button', { class: 'player-play-btn', id: 'player-play-btn' }, '▶');
     playBtn.disabled = true;
@@ -195,13 +289,32 @@ function createPlayerEl() {
     const volEl = el('input', { type: 'range', class: 'player-volume', id: 'player-volume', min: '0', max: '1', step: '0.05', value: '1' });
     volEl.addEventListener('input', () => wavesurfer?.setVolume(parseFloat(volEl.value)));
 
+    const prevBtn = el('button', { class: 'player-nav-btn', id: 'player-prev-btn', title: 'Previous' }, '⏮');
+    prevBtn.disabled = true;
+    prevBtn.addEventListener('click', prevTrack);
+
+    const nextBtn = el('button', { class: 'player-nav-btn', id: 'player-next-btn', title: 'Next' }, '⏭');
+    nextBtn.disabled = true;
+    nextBtn.addEventListener('click', nextTrack);
+
+    const histBtn = el('button', { class: 'player-nav-btn', id: 'player-hist-btn', title: 'History' }, '☰');
+    histBtn.addEventListener('click', toggleHistoryPopup);
+
+    const rightControls = el('div', { class: 'player-right-controls' });
+    rightControls.append(prevBtn, nextBtn, histBtn);
+
     const topRow = el('div', { class: 'player-top-row' });
     topRow.append(
         closeBtn, playBtn, volEl,
         el('span', { id: 'player-label', class: 'player-label' }),
         el('span', { id: 'player-time',  class: 'player-time' }),
+        rightControls,
     );
-    player.append(el('div', { id: 'waveform' }), topRow);
+    const waveResetPad = el('div', { class: 'waveform-reset-pad', title: 'Seek to start' });
+    waveResetPad.addEventListener('click', () => { if (wavesurfer) wavesurfer.seekTo(0); });
+    const waveArea = el('div', { class: 'waveform-area' });
+    waveArea.append(waveResetPad, el('div', { id: 'waveform' }));
+    player.append(waveArea, topRow);
     return player;
 }
 
@@ -216,6 +329,7 @@ async function fetchPosts() {
         buildFilterOptions();
         renderList();
         onHashChange();
+        await restoreTrackFromUrl();
     } catch {
         document.getElementById('list-view').innerHTML = '<p class="error">Failed to load posts.</p>';
     }
@@ -232,6 +346,18 @@ async function fetchDetail(id) {
     const post = await res.json();
     detailCache[id] = post;
     return post;
+}
+
+/**
+ * @param {string} mediaId
+ * @returns {MediaEntry | null}
+ */
+function findMediaInPosts(mediaId) {
+    for (const post of allPosts) {
+        const entry = (post.media || {})[mediaId];
+        if (entry) return entry;
+    }
+    return null;
 }
 
 // ── Filter options ────────────────────────────────────────────────────────
@@ -710,10 +836,24 @@ function initWaveSurfer() {
     wavesurfer.on('timeupdate', t => {
         const dur = wavesurfer.getDuration() || 0;
         document.getElementById('player-time').textContent = `${fmtTime(t)} / ${fmtTime(dur)}`;
+        if (currentMediaId && !_tsSaveTimer) {
+            _tsSaveTimer = setTimeout(() => {
+                if (currentMediaId) saveTimestamp(currentMediaId, wavesurfer.getCurrentTime());
+                _tsSaveTimer = null;
+            }, 10000);
+        }
     });
     wavesurfer.on('play',   () => { document.getElementById('player-play-btn').textContent = '⏸'; });
-    wavesurfer.on('pause',  () => { document.getElementById('player-play-btn').textContent = '▶'; });
-    wavesurfer.on('finish', () => { document.getElementById('player-play-btn').textContent = '▶'; });
+    wavesurfer.on('pause',  () => {
+        if (_tsSaveTimer) { clearTimeout(_tsSaveTimer); _tsSaveTimer = null; }
+        if (currentMediaId) saveTimestamp(currentMediaId, wavesurfer.getCurrentTime());
+        document.getElementById('player-play-btn').textContent = '▶';
+    });
+    wavesurfer.on('finish', () => {
+        if (_tsSaveTimer) { clearTimeout(_tsSaveTimer); _tsSaveTimer = null; }
+        if (currentMediaId) clearTimestamp(currentMediaId);
+        document.getElementById('player-play-btn').textContent = '▶';
+    });
 }
 
 function fmtTime(s) {
@@ -747,13 +887,33 @@ function logScalePeaks(peaks) {
     return peaks.map(v => Math.log1p(v * WAVEFORM_LOG_FACTOR) / scale);
 }
 
-async function playTrack(src, label) {
+/** @param {number} deltaSec */
+function seekRelative(deltaSec) {
+    if (!wavesurfer) return;
+    const dur = wavesurfer.getDuration();
+    if (!dur) return;
+    const t = Math.max(0, Math.min(dur, wavesurfer.getCurrentTime() + deltaSec));
+    wavesurfer.seekTo(t / dur);
+}
+
+/**
+ * @param {string} src
+ * @param {string} label
+ * @param {{ fromHistory?: boolean, autoplay?: boolean }} [opts]
+ */
+async function playTrack(src, label, { fromHistory = false, autoplay = true } = {}) {
+    const mediaId = mediaIdFromSrc(src);
+    currentTrackSrc = src;
+    currentMediaId  = mediaId;
+    if (!fromHistory) addToHistory({ mediaId, src, label });
+    replaceFilters();
+
     _waveformAbort?.abort();
     _waveformAbort = new AbortController();
     const { signal } = _waveformAbort;
+    if (_tsSaveTimer) { clearTimeout(_tsSaveTimer); _tsSaveTimer = null; }
 
     wavesurfer.pause();
-
     const player  = document.getElementById('audio-player');
     const playBtn = document.getElementById('player-play-btn');
     const waveEl  = document.getElementById('waveform');
@@ -767,7 +927,7 @@ async function playTrack(src, label) {
 
     let peaks = null;
     try {
-        peaks = await fetchWaveformPeaks(mediaIdFromSrc(src), signal);
+        peaks = await fetchWaveformPeaks(mediaId, signal);
     } catch (e) {
         if (e.name === 'AbortError') return;
         console.warn('[waveform] fetch failed:', e);
@@ -775,8 +935,127 @@ async function playTrack(src, label) {
     delete waveEl.dataset.loading;
 
     await wavesurfer.load(src, peaks ? [logScalePeaks(peaks)] : undefined);
+    const savedTime = loadTimestamp(mediaId);
+    const dur = wavesurfer.getDuration();
+    if (savedTime > 1 && dur > 0 && savedTime < dur - 2) wavesurfer.seekTo(savedTime / dur);
     playBtn.disabled = false;
-    wavesurfer.play();
+    if (autoplay) wavesurfer.play();
+}
+
+/** @param {HistoryEntry} entry */
+function addToHistory(entry) {
+    playerHistory = playerHistory.filter(h => h.mediaId !== entry.mediaId);
+    playerHistory.unshift(entry);
+    if (playerHistory.length > HISTORY_MAX) playerHistory.length = HISTORY_MAX;
+    historyCursor = 0;
+    saveHistory();
+    syncHistoryButtons();
+    if (!document.getElementById('player-history-popup')?.hidden) renderHistoryList();
+}
+
+function syncHistoryButtons() {
+    const prevBtn = document.getElementById('player-prev-btn');
+    const nextBtn = document.getElementById('player-next-btn');
+    if (prevBtn) prevBtn.disabled = historyCursor + 1 >= playerHistory.length;
+    if (nextBtn) nextBtn.disabled = historyCursor <= 0;
+}
+
+function prevTrack() {
+    const idx = historyCursor + 1;
+    if (idx >= playerHistory.length) return;
+    historyCursor = idx;
+    syncHistoryButtons();
+    const { src, label } = playerHistory[idx];
+    playTrack(src, label, { fromHistory: true });
+}
+
+function nextTrack() {
+    const idx = historyCursor - 1;
+    if (idx < 0) return;
+    historyCursor = idx;
+    syncHistoryButtons();
+    const { src, label } = playerHistory[idx];
+    playTrack(src, label, { fromHistory: true });
+}
+
+// ── History popup ─────────────────────────────────────────────────────────
+
+function createHistoryPopup() {
+    const popup    = el('div', { id: 'player-history-popup' });
+    popup.hidden   = true;
+    const header   = el('div', { class: 'history-header' });
+    const clearBtn = el('button', { class: 'history-clear-btn' }, 'Clear');
+    clearBtn.addEventListener('click', () => {
+        playerHistory = [];
+        historyCursor = -1;
+        saveHistory();
+        renderHistoryList();
+        syncHistoryButtons();
+    });
+    header.append(el('span', { class: 'history-title' }, 'History'), clearBtn);
+    popup.append(header, el('div', { class: 'history-list', id: 'history-list' }));
+    return popup;
+}
+
+function toggleHistoryPopup() {
+    const popup = document.getElementById('player-history-popup');
+    if (!popup) return;
+    const willShow = popup.hidden;
+    popup.hidden   = !popup.hidden;
+    if (willShow) renderHistoryList();
+}
+
+function renderHistoryList() {
+    const list = document.getElementById('history-list');
+    if (!list) return;
+    list.innerHTML = '';
+    if (!playerHistory.length) {
+        list.append(el('p', { class: 'history-empty' }, 'No history yet.'));
+        return;
+    }
+    // render oldest→newest so newest appears at bottom after scroll
+    playerHistory.slice().reverse().forEach((entry, reverseIdx) => {
+        const i       = playerHistory.length - 1 - reverseIdx;
+        const item    = el('div', { class: 'history-item' + (i === historyCursor ? ' active' : '') });
+        const labelEl = el('span', { class: 'history-item-label' });
+        labelEl.textContent = entry.label;
+        labelEl.title       = entry.label;
+        labelEl.addEventListener('click', () => {
+            document.getElementById('player-history-popup').hidden = true;
+            historyCursor = i;
+            syncHistoryButtons();
+            playTrack(entry.src, entry.label, { fromHistory: true });
+        });
+        const removeBtn = el('button', { class: 'history-item-remove', title: 'Remove' }, '×');
+        removeBtn.addEventListener('click', e => {
+            e.stopPropagation();
+            if (historyCursor > i) historyCursor--;
+            else if (historyCursor === i) historyCursor = -1;
+            playerHistory.splice(i, 1);
+            saveHistory();
+            renderHistoryList();
+            syncHistoryButtons();
+        });
+        item.append(labelEl, removeBtn);
+        list.append(item);
+    });
+    list.scrollTop = list.scrollHeight;
+}
+
+async function restoreTrackFromUrl() {
+    const mediaId = new URLSearchParams(location.search).get('track');
+    if (!mediaId) return;
+    let entry = findMediaInPosts(mediaId);
+    if (!entry) {
+        try {
+            const res = await fetch(`/api/media/${encodeURIComponent(mediaId)}`);
+            if (res.ok) entry = await res.json();
+        } catch { return; }
+    }
+    if (!entry) return;
+    const src   = rawToSrc(`media/${entry.filename}`);
+    const label = entry.title || mediaId;
+    await playTrack(src, label, { autoplay: false });
 }
 
 // ── API mutations ─────────────────────────────────────────────────────────

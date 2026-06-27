@@ -539,9 +539,24 @@ button:hover { background: var(--surface); border-color: var(--accent); }
     cursor: pointer;
 }
 
-#waveform {
+.waveform-area {
     flex: 1;
     min-height: 0;
+    display: flex;
+    overflow: hidden;
+}
+
+.waveform-reset-pad {
+    width: 12px;
+    flex-shrink: 0;
+    background: #0a0a0a;
+    cursor: pointer;
+    transition: background 0.12s;
+}
+.waveform-reset-pad:hover { background: rgba(192, 112, 74, 0.25); }
+
+#waveform {
+    flex: 1;
     position: relative;
     cursor: pointer;
     background: #0a0a0a;
@@ -567,3 +582,121 @@ button:hover { background: var(--surface); border-color: var(--accent); }
 
 .loading, .error { padding: 40px 20px; color: var(--text-muted); }
 .empty-state { padding: 60px 20px; color: var(--text-muted); text-align: center; }
+
+/* ── Player right controls ───────────────────────────────────────────────── */
+
+.player-right-controls {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    flex-shrink: 0;
+}
+
+.player-nav-btn {
+    flex-shrink: 0;
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    font-size: 13px;
+    border-radius: 4px;
+    background: transparent;
+    border-color: var(--border);
+    color: var(--text-muted);
+}
+.player-nav-btn:hover { background: var(--surface2); color: var(--text); border-color: var(--accent); }
+.player-nav-btn:disabled { opacity: 0.3; cursor: default; }
+.player-nav-btn:disabled:hover { background: transparent; color: var(--text-muted); border-color: var(--border); }
+
+/* ── History popup ───────────────────────────────────────────────────────── */
+
+#player-history-popup {
+    position: fixed;
+    bottom: var(--player-h);
+    right: 0;
+    width: 300px;
+    max-height: 400px;
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-bottom: none;
+    border-radius: 6px 0 0 0;
+    display: flex;
+    flex-direction: column;
+    z-index: 302;
+    overflow: hidden;
+}
+
+.history-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-bottom: 1px solid var(--border);
+    flex-shrink: 0;
+}
+
+.history-title {
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted);
+}
+
+.history-clear-btn {
+    font-size: 11px;
+    padding: 2px 8px;
+    background: transparent;
+    border-color: var(--border);
+    color: var(--text-muted);
+}
+.history-clear-btn:hover { color: var(--accent); border-color: var(--accent); background: transparent; }
+
+.history-list { overflow-y: auto; flex: 1; display: flex; flex-direction: column; }
+
+.history-empty {
+    padding: 12px;
+    color: var(--text-muted);
+    font-size: 12px;
+    font-style: italic;
+}
+
+.history-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 8px 6px 12px;
+    font-size: 13px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.04);
+}
+.history-item:hover { background: var(--surface2); }
+.history-item.active { background: rgba(192, 112, 74, 0.08); }
+
+.history-item-label {
+    flex: 1;
+    color: var(--text-muted);
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
+}
+.history-item:hover .history-item-label { color: var(--text); }
+.history-item.active .history-item-label { color: var(--accent); }
+.history-item.active .history-item-label::before { content: '▶ '; font-size: 10px; }
+
+.history-item-remove {
+    flex-shrink: 0;
+    width: 20px;
+    height: 20px;
+    padding: 0;
+    font-size: 12px;
+    border-radius: 50%;
+    background: transparent;
+    border-color: transparent;
+    color: var(--text-muted);
+    opacity: 0;
+    transition: opacity 0.1s;
+    line-height: 1;
+}
+.history-item:hover .history-item-remove { opacity: 1; }
+.history-item-remove:hover { background: var(--surface); border-color: var(--border); color: var(--accent); opacity: 1; }
