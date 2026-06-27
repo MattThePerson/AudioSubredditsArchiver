@@ -1,4 +1,5 @@
 import html as html_module
+import re
 from datetime import datetime, timezone
 from http.cookiejar import MozillaCookieJar
 
@@ -13,6 +14,10 @@ AUDIO_DOMAINS = [
     "soundgasm.net",
     "whyp.it",
 ]
+
+_COMMENT_URL_RE = re.compile(
+    r'https?://(?:' + '|'.join(re.escape(d) for d in AUDIO_DOMAINS) + r')[^\s)\]"\'<>]*'
+)
 
 def normalise_subreddit(value: str) -> str:
     # accepts slug or any reddit URL
@@ -32,6 +37,19 @@ def fetch_listing(subreddit: str, sort: str, jar: MozillaCookieJar | None, limit
     data = res.json()
     children = data['data']['children']
     return [_parse_post(c['data']) for c in children]
+
+def _parse_post_id(id_or_url: str) -> str:
+    m = re.search(r'/comments/([a-z0-9]+)', id_or_url)
+    return m.group(1) if m else id_or_url.strip('/')
+
+def fetch_post(id_or_url: str, jar: MozillaCookieJar | None) -> Post:
+    post_id = _parse_post_id(id_or_url)
+    url = f"https://old.reddit.com/comments/{post_id}.json"
+    res = requests.get(url, cookies=jar, headers={'User-Agent': _UA})
+    if res.status_code != 200:
+        raise Exception(f"bad status {res.status_code} for {url}")
+    data = res.json()
+    return _parse_post(data[0]['data']['children'][0]['data'])
 
 def fetch_comments(post_id: str, subreddit: str, jar: MozillaCookieJar | None) -> list[Comment]:
     url = f"https://old.reddit.com/r/{subreddit}/comments/{post_id}.json"
@@ -75,6 +93,18 @@ def _extract_body(d: dict) -> tuple[str, list[str]]:
             if href not in media_urls:
                 media_urls.append(href)
     return soup.prettify(), media_urls
+
+def extract_comment_media_urls(comments: list[Comment]) -> list[str]:
+    urls: list[str] = []
+    stack = list(comments)
+    while stack:
+        c = stack.pop()
+        for m in _COMMENT_URL_RE.finditer(c.body):
+            url = m.group().rstrip('.,')
+            if url not in urls:
+                urls.append(url)
+        stack.extend(c.replies)
+    return urls
 
 def parse_title(title_raw: str) -> ParsedPost:
     category, title, tags = split_raw_title(title_raw)

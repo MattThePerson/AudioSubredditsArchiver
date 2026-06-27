@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Literal
 
 from lib import config, cookies, io, media, scraper
-from lib.models import DownloadEntry, MediaResult, Post, PostIndexEntry
+from lib.models import Comment, DownloadEntry, MediaResult, Post, PostIndexEntry
 
 _RESET = '\033[0m'
 _BLUE  = '\033[94m'
@@ -137,8 +137,20 @@ def _update_interactions(post: Post, data_dir: Path, stats: dict, jar: MozillaCo
     if post.post_id in index:
         index[post.post_id].upvotes = post.upvotes
 
-def _process_post(post: Post, data_dir: Path, stats: dict, jar: MozillaCookieJar | None, skip_comments: bool, now: str, index: dict[str, PostIndexEntry]) -> Literal['ok', 'failed']:
-    """Download media and fetch comments for one post. Returns media_status."""
+def _fetch_comments(post: Post, jar: MozillaCookieJar | None, skip_comments: bool) -> list[Comment] | None:
+    if skip_comments:
+        return None
+    try:
+        comments = scraper.fetch_comments(post.post_id, post.subreddit, jar)
+        n = len(comments)
+        print(f"  scraped {n} comment{'s' if n != 1 else ''}")
+        time.sleep(1)
+        return comments
+    except Exception as e:
+        print(f"  {_RED}comments failed: {e}{_RESET}")
+        return None
+
+def _process_post(post: Post, data_dir: Path, stats: dict, now: str, index: dict[str, PostIndexEntry], comments: list[Comment] | None) -> Literal['ok', 'failed']:
     all_ok = True
     pending = False
 
@@ -158,16 +170,6 @@ def _process_post(post: Post, data_dir: Path, stats: dict, jar: MozillaCookieJar
             else:
                 stats['media_failed'] += 1
                 all_ok = False
-
-    comments = None
-    if not skip_comments:
-        try:
-            comments = scraper.fetch_comments(post.post_id, post.subreddit, jar)
-            n = len(comments)
-            print(f"  scraped {n} comment{'s' if n != 1 else ''}")
-            time.sleep(1)
-        except Exception as e:
-            print(f"  {_RED}comments failed: {e}{_RESET}")
 
     io.save_post(post, data_dir)
     io.save_interact(post, data_dir, comments=comments)
@@ -209,6 +211,55 @@ def _print_report(fetched: int, stats: dict, elapsed: float):
     print("=" * 48)
 
 # ====================================================================================================
+# Handle
+# ====================================================================================================
+
+def _scrapePosts(posts, data_dir, jar):
+    downloads = io.load_downloads(data_dir)
+    index = io.load_posts_index(data_dir)
+    now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
+    stats = {'posts_new': 0, 'posts_updated': 0, 'posts_skipped': 0, 'no_audio': 0, 'media_ok': 0, 'media_exists': 0, 'media_failed': 0}
+    min_sleep = 0.1
+
+    for i, post in enumerate(posts, 1):
+        _print_header(post, i, len(posts))
+
+        if post.post_id in downloads and not args.redo_scraped:
+            if args.update:
+                _print_status("updating interactions", _BLUE)
+                _update_interactions(post, data_dir, stats, jar, args.skip_comments, index)
+            else:
+                _print_status("already scraped, not redoing")
+                stats['posts_skipped'] += 1
+            print()
+            time.sleep(min_sleep)
+            continue
+
+        comments = _fetch_comments(post, jar, args.skip_comments)
+        if comments:
+            extra = [u for u in scraper.extract_comment_media_urls(comments) if u not in post.media_urls]
+            if extra:
+                _print_status(f"{len(extra)} extra audio link{'s' if len(extra) != 1 else ''} found in comments", _BLUE)
+                post.media_urls.extend(extra)
+
+        if not post.media_urls:
+            _print_status("skipping (no audio links)")
+            stats['no_audio'] += 1
+            print()
+            time.sleep(min_sleep)
+            continue
+
+        if post.post_id in downloads:
+            _print_status("already exists, replacing")
+
+        status = _process_post(post, data_dir, stats, now, index, comments)
+        downloads[post.post_id] = DownloadEntry(url=post.url, date_downloaded=now, media_status=status)
+        stats['posts_new'] += 1
+        print()
+
+    return downloads, index, stats
+
+# ====================================================================================================
 # Main
 # ====================================================================================================
 
@@ -222,67 +273,38 @@ def main(cfg: config.Config, args: argparse.Namespace):
         print("(--list not yet implemented)")
         return
 
-    if args.post:
-        print("(--post not yet implemented)")
-        return
-
     if args.retry_failed:
         print("(--retry-failed not yet implemented)")
         return
 
-    if not args.subreddit:
+    jar = cookies.get_jar(args)
+    data_dir = Path(cfg.data_dir)
+
+    if args.post:
+        print("fetching post...")
+        try:
+            posts = [scraper.fetch_post(args.post, jar)]
+        except Exception as e:
+            print(f"error: {e}")
+            return
+    elif args.subreddit:
+        sort, timeframe = _resolve_sort(args)
+        sort_label = f"{sort}/{timeframe}" if timeframe else sort
+        sub = scraper.normalise_subreddit(args.subreddit)
+        print(f"fetching r/{sub} ({sort_label})...")
+        posts = scraper.fetch_listing(sub, sort, jar, limit=args.limit, timeframe=timeframe)
+        print(f"  {len(posts)} posts found\n")
+    else:
         print("error: provide a subreddit name/URL or use --post / --list")
         return
 
-    sort, timeframe = _resolve_sort(args)
-    sort_label = f"{sort}/{timeframe}" if timeframe else sort
-    sub = scraper.normalise_subreddit(args.subreddit)
-    data_dir = Path(cfg.data_dir)
-
-    print(f"fetching r/{sub} ({sort_label})...")
-    jar = cookies.get_jar(args)
-    posts = scraper.fetch_listing(sub, sort, jar, limit=args.limit, timeframe=timeframe)
-    print(f"  {len(posts)} posts found\n")
-
-    downloads = io.load_downloads(data_dir)
-    index = io.load_posts_index(data_dir)
-    now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
-    stats = {'posts_new': 0, 'posts_updated': 0, 'posts_skipped': 0, 'no_audio': 0, 'media_ok': 0, 'media_exists': 0, 'media_failed': 0}
     t_start = time.time()
-    min_sleep = 0.1
-
-    for i, post in enumerate(posts, 1):
-        _print_header(post, i, len(posts))
-
-        if not post.media_urls:
-            _print_status("skipping (no audio links)")
-            stats['no_audio'] += 1
-            print()
-            time.sleep(min_sleep)
-            continue
-
-        if post.post_id in downloads and not args.redo_scraped:
-            if args.update:
-                _print_status("updating interactions", _BLUE)
-                _update_interactions(post, data_dir, stats, jar, args.skip_comments, index)
-            else:
-                _print_status("already scraped, not redoing")
-                stats['posts_skipped'] += 1
-            print()
-            time.sleep(min_sleep)
-            continue
-
-        if post.post_id in downloads:
-            _print_status("already exists, replacing")
-
-        status = _process_post(post, data_dir, stats, jar, skip_comments=args.skip_comments, now=now, index=index)
-        downloads[post.post_id] = DownloadEntry(url=post.url, date_downloaded=now, media_status=status)
-        stats['posts_new'] += 1
-        print()
+    downloads, index, stats = _scrapePosts(posts, data_dir, jar)
 
     io.save_downloads(downloads, data_dir)
     io.save_posts_index(index, data_dir)
     _print_report(len(posts), stats, time.time() - t_start)
+
 
 # ====================================================================================================
 # CLI
