@@ -1,12 +1,113 @@
+// @ts-check
+// Data flow: fetchPosts → allPosts → applyFilters → renderList.
+// post.media is always Record<media_id, MediaEntry> in both list and detail responses (never an array).
+// PostDetail (from /api/posts/{id}) extends Post with body_html + comments.
+
+// ── Type definitions ──────────────────────────────────────────────────────
+
+/**
+ * @typedef {Object} MediaEntry
+ * @property {string} url
+ * @property {string} filename
+ * @property {string} [date_downloaded]
+ * @property {number|null} [duration]
+ * @property {number|null} [filesize]
+ * @property {string|null} [title]
+ * @property {string|null} [description]
+ */
+
+/**
+ * @typedef {Object} Comment
+ * @property {string} id
+ * @property {string} author
+ * @property {string} body
+ * @property {string} [body_html]
+ * @property {number} score
+ * @property {string} date
+ * @property {Comment[]} replies
+ */
+
+/**
+ * Post as returned by /api/posts (list) and /api/posts/{id} (detail).
+ * post.media is a Record keyed by media_id, built from media/data.json by the Flask API.
+ * @typedef {Object} Post
+ * @property {string} post_id
+ * @property {string} url
+ * @property {string} subreddit
+ * @property {string} author
+ * @property {string} date_uploaded
+ * @property {string} title_raw
+ * @property {string} flair
+ * @property {Record<string, MediaEntry>} media
+ * @property {string} title
+ * @property {string} category
+ * @property {string[]} tags
+ * @property {string} date_scraped
+ * @property {string} date_added
+ * @property {number} upvotes
+ * @property {string[]} user_tags
+ * @property {boolean} user_favourited
+ * @property {string|null} date_favourited
+ */
+
+/**
+ * Full post from /api/posts/{id}: Post plus rendered body and comments.
+ * @typedef {Post & { body_html: string, comments: Comment[] }} PostDetail
+ */
+
+/** Internal player track built from a MediaEntry. @typedef {{ src: string, title: string }} Track */
+
+/**
+ * @typedef {Object} FilterState
+ * @property {string} subreddit
+ * @property {string} category
+ * @property {string} tag
+ * @property {string} author
+ * @property {string} flair
+ * @property {boolean} favourites
+ * @property {string} search
+ */
+
+/** @typedef {{ field: string, dir: 'asc'|'desc' }} SortState */
+
+/**
+ * @typedef {Object} FilterOptions
+ * @property {string[]} subreddits
+ * @property {string[]} categories
+ * @property {string[]} tags
+ * @property {string[]} authors
+ * @property {string[]} flairs
+ */
+
+/**
+ * WaveSurfer instance (CDN global). Only the methods used here are listed.
+ * @typedef {Object} WaveSurfer
+ * @property {() => void} pause
+ * @property {() => void} play
+ * @property {() => void} playPause
+ * @property {() => number} getDuration
+ * @property {(v: number) => void} setVolume
+ * @property {(url: string, peaks?: number[][]) => Promise<void>} load
+ * @property {(event: string, cb: Function) => void} on
+ */
+
 // ── State ────────────────────────────────────────────────────────────────
 
+/** @type {Post[]} */
 let allPosts = [];
+/** @type {FilterState} */
 let filterState   = { subreddit: '', category: '', tag: '', author: '', flair: '', favourites: false, search: '' };
+/** @type {SortState} */
 let sortState     = { field: 'date_added', dir: 'desc' };
+/** @type {FilterOptions} */
 let filterOptions = { subreddits: [], categories: [], tags: [], authors: [], flairs: [] };
+/** @type {number} */
 let savedScroll   = 0;
+/** @type {Record<string, PostDetail>} */
 let detailCache   = {};
+/** @type {WaveSurfer | null} */
 let wavesurfer    = null;
+/** @type {AbortController | null} */
 let _waveformAbort = null;
 
 // ── URL / filter sync ─────────────────────────────────────────────────────
@@ -120,6 +221,10 @@ async function fetchPosts() {
     }
 }
 
+/**
+ * @param {string} id
+ * @returns {Promise<PostDetail | null>}
+ */
 async function fetchDetail(id) {
     if (detailCache[id]) return detailCache[id];
     const res = await fetch(`/api/posts/${id}`);
@@ -410,10 +515,20 @@ function renderPostHeader(post) {
     return header;
 }
 
+/**
+ * URL-encodes each path segment, then prepends "/".
+ * @param {string} raw  e.g. "media/soundgasm_abc.m4a"
+ * @returns {string}    e.g. "/media/soundgasm_abc.m4a"
+ */
 function rawToSrc(raw) {
     return '/' + raw.split('/').map(encodeURIComponent).join('/');
 }
 
+/**
+ * @param {string} postId
+ * @param {Record<string, MediaEntry>} media  post.media keyed by media_id
+ * @returns {Track[]}
+ */
 function buildTracks(postId, media) {
     return Object.entries(media).map(([mid, entry]) => ({
         src:   rawToSrc(`media/${entry.filename}`),
@@ -550,6 +665,11 @@ function renderComments(comments) {
     return section;
 }
 
+/**
+ * @param {Comment} c
+ * @param {number} depth
+ * @returns {HTMLElement}
+ */
 function renderCommentNode(c, depth) {
     const node = el('div', { class: 'comment' });
     const header = el('div', { class: 'comment-header' });
@@ -602,11 +722,21 @@ function fmtTime(s) {
     return `${m}:${sec}`;
 }
 
+/**
+ * Strips the file extension from the last URL path segment to get the media_id.
+ * @param {string} src  e.g. "/media/soundgasm_abc.m4a"
+ * @returns {string}    e.g. "soundgasm_abc"
+ */
 function mediaIdFromSrc(src) {
     const filename = decodeURIComponent(new URL(src, location.href).pathname.split('/').pop());
     return filename.replace(/\.[^.]+$/, '');
 }
 
+/**
+ * @param {string} mediaId
+ * @param {AbortSignal} signal
+ * @returns {Promise<number[] | null>}
+ */
 async function fetchWaveformPeaks(mediaId, signal) {
     const r = await fetch(`/api/waveform/${encodeURIComponent(mediaId)}`, { signal });
     return r.ok ? r.json() : null;
@@ -680,6 +810,10 @@ async function toggleFavourite(postId) {
     return data;
 }
 
+/**
+ * @param {string} postId
+ * @param {Partial<Post>} fields  merged into allPosts and detailCache in-place
+ */
 function patchPost(postId, fields) {
     const post = allPosts.find(p => p.post_id === postId);
     if (post) Object.assign(post, fields);
@@ -688,6 +822,12 @@ function patchPost(postId, fields) {
 
 // ── DOM helper ────────────────────────────────────────────────────────────
 
+/**
+ * @param {string} tag
+ * @param {Record<string, string>} [attrs]
+ * @param {string} [text]
+ * @returns {HTMLElement}
+ */
 function el(tag, attrs = {}, text) {
     const node = document.createElement(tag);
     for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, v);
