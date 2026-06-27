@@ -299,25 +299,41 @@ function renderPostLeft(post) {
     return col;
 }
 
+function rawToSrc(raw) {
+    return '/' + raw.split('/').map(encodeURIComponent).join('/');
+}
+
 function getMediaTracks(bodyHtml) {
     const tmp = document.createElement('div');
     tmp.innerHTML = bodyHtml;
-    return [...tmp.querySelectorAll('a.media-link[data-local-media-src]')].map(a => {
+    const tracks = [...tmp.querySelectorAll('a.media-link[data-local-media-src]')].map(a => {
         const raw  = a.getAttribute('data-local-media-src');
         const name = raw.split('/').pop().replace(/^(?:\[.*?\]\s*)+/, '').trim();
-        return { src: '/' + raw, label: name || raw.split('/').pop() };
+        return { src: rawToSrc(raw), label: name || raw.split('/').pop() };
     });
+    console.log('[tracks]', tracks.length, 'local tracks found:', tracks.map(t => t.src));
+    return tracks;
 }
 
 function renderPostBodyHtml(post, tracks) {
     const container = el('div', { class: 'post-body' });
     container.innerHTML = post.body_html || '';
-    [...container.querySelectorAll('a.media-link[data-local-media-src]')].forEach((a, i) => {
-        const track = tracks[i];
-        const btn   = el('button', { class: 'body-audio-btn' }, `▶ ${track?.label || 'Listen'}`);
-        if (track) btn.addEventListener('click', () => playTrack(track.src, track.label));
+    const links = container.querySelectorAll('a.media-link');
+    console.log(`[body] found ${links.length} a.media-link elements in post ${post.post_id}`);
+    for (const a of links) {
+        const raw = a.getAttribute('data-local-media-src');
+        console.log(`[body] link href="${a.href}" data-local-media-src="${raw}"`);
+        const btn = el('button', { class: 'body-audio-btn' }, `▶ ${a.textContent.trim() || 'Listen'}`);
+        if (raw) {
+            const src   = rawToSrc(raw);
+            const name  = raw.split('/').pop().replace(/^(?:\[.*?\]\s*)+/, '').trim();
+            btn.addEventListener('click', () => playTrack(src, name || raw.split('/').pop()));
+        } else {
+            btn.disabled = true;
+            btn.title    = 'Audio not yet downloaded';
+        }
         a.replaceWith(btn);
-    });
+    }
     return container;
 }
 
@@ -426,20 +442,24 @@ function renderCommentNode(c, depth) {
 // ── Audio player ──────────────────────────────────────────────────────────
 
 function playTrack(src, label) {
+    console.log(`[playTrack] src="${src}" label="${label}"`);
     const player  = document.getElementById('audio-player');
     const audio   = document.getElementById('player-audio');
     const labelEl = document.getElementById('player-label');
     player.hidden = false;
     labelEl.textContent = label || '';
     const resolved = new URL(src, location.href).href;
+    console.log(`[playTrack] resolved="${resolved}" current="${audio.src}" same=${audio.src === resolved}`);
     if (audio.src !== resolved) audio.src = src;
-    audio.play();
+    audio.play().catch(err => console.error('[playTrack] play() failed:', err));
 }
 
 async function playCard(postId) {
+    console.log(`[playCard] postId=${postId}`);
     const post   = await fetchDetail(postId);
     const tracks = getMediaTracks(post?.body_html || '');
     if (tracks.length) playTrack(tracks[0].src, tracks[0].label);
+    else console.warn('[playCard] no tracks found for post', postId);
 }
 
 // ── API mutations ─────────────────────────────────────────────────────────

@@ -33,7 +33,7 @@ def download_post_media(post: Post, data_dir: Path) -> list[MediaResult]:
         t0 = time.time()
         try:
             meta = _get_metadata(url)
-            filename = f"[{meta['extractor']}] [{meta['id']}] {meta['title']}.{meta['ext']}"
+            filename = f"{meta['extractor']}_{meta['id']}.{meta['ext']}"
             rel_path = Path("media") / post.post_id / filename
             savepath = data_dir / rel_path
 
