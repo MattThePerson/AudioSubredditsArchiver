@@ -9,6 +9,7 @@ class Comment(BaseModel):
     body: str
     score: int
     date: str
+    body_html: str = ''
     replies: list['Comment'] = []
 
 Comment.model_rebuild()
@@ -72,6 +73,7 @@ class PostIndexEntry(BaseModel):
     date_scraped: str
     date_added: str
     upvotes: int
+    comments_count: int = 0
     source: str = "reddit.com"
 
 
@@ -98,3 +100,6 @@ class MediaEntry(BaseModel):
     filesize: int | None = None
     title: str | None = None
     description: str | None = None
+    date_uploaded: str | None = None
+    author: str | None = None
+    extractor: str | None = None

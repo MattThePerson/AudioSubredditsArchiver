@@ -14,6 +14,9 @@
  * @property {number|null} [filesize]
  * @property {string|null} [title]
  * @property {string|null} [description]
+ * @property {string|null} [extractor]
+ * @property {string|null} [author]
+ * @property {string|null} [date_uploaded]
  */
 
 /**
@@ -45,6 +48,7 @@
  * @property {string} date_scraped
  * @property {string} date_added
  * @property {number} upvotes
+ * @property {number} comments_count
  * @property {string[]} user_tags
  * @property {boolean} user_favourited
  * @property {string|null} date_favourited
@@ -55,7 +59,7 @@
  * @typedef {Post & { body_html: string, comments: Comment[] }} PostDetail
  */
 
-/** Internal player track built from a MediaEntry. @typedef {{ src: string, title: string }} Track */
+/** Internal player track built from a MediaEntry. @typedef {{ src: string, title: string, filename: string }} Track */
 
 /**
  * @typedef {Object} FilterState
@@ -66,6 +70,7 @@
  * @property {string} flair
  * @property {boolean} favourites
  * @property {string} search
+ * @property {string} media  media_id to filter posts that reference this audio
  */
 
 /** @typedef {{ field: string, dir: 'asc'|'desc' }} SortState */
@@ -103,7 +108,7 @@
 /** @type {Post[]} */
 let allPosts = [];
 /** @type {FilterState} */
-let filterState   = { subreddit: '', category: '', tag: '', author: '', flair: '', favourites: false, search: '' };
+let filterState   = { subreddit: '', category: '', tag: '', author: '', flair: '', favourites: false, search: '', media: '' };
 /** @type {SortState} */
 let sortState     = { field: 'date_added', dir: 'desc' };
 /** @type {FilterOptions} */
@@ -126,16 +131,24 @@ let playerHistory   = [];
 let historyCursor   = -1;
 /** @type {ReturnType<typeof setTimeout> | null} */
 let _tsSaveTimer    = null;
+/** @type {IntersectionObserver | null} */
+let _cardObserver   = null;
 /** @type {Record<string, MediaEntry> | null} null = not yet fetched */
 let allMedia        = null;
+/** @type {Record<string, number>} post reference count per media_id, built from allPosts */
+let mediaPostCount  = {};
 /** @type {SortState} */
-let audiosSortState = { field: 'duration', dir: 'desc' };
+let audiosSortState = { field: 'date_downloaded', dir: 'desc' };
 /** @type {Record<string, { fav: boolean, tags: string[] }>} */
 let mediaInteract   = {};
 /** @type {{ source: string, tag: string, favourites: boolean, durationMin: string, durationMax: string }} */
 let audiosFilterState   = { source: '', tag: '', favourites: false, durationMin: '', durationMax: '' };
 /** @type {{ sources: string[], tags: string[] }} */
 let audiosFilterOptions = { sources: [], tags: [] };
+/** @type {number} 0–1 */
+let _volLevel = 1.0;
+/** True when the page was loaded with a #post-/#audio- hash already in the URL (opened in new tab). */
+let _hashPresentOnLoad = location.hash.startsWith('#post-') || location.hash.startsWith('#audio-');
 
 // ── LocalStorage ──────────────────────────────────────────────────────────
 
@@ -191,15 +204,79 @@ function buildFilterUrl() {
     for (const [k, v] of Object.entries(filterState)) {
         if (v !== '' && v !== false) p.set(k, String(v));
     }
-    if (sortState.field !== 'date_added') p.set('sort', sortState.field);
-    if (sortState.dir  !== 'desc')        p.set('dir',  sortState.dir);
+    const onAudios     = location.pathname === '/audios/';
+    const curSort      = onAudios ? audiosSortState : sortState;
+    const defaultField = onAudios ? 'date_downloaded' : 'date_added';
+    if (curSort.field !== defaultField) p.set('sort', curSort.field);
+    if (curSort.dir   !== 'desc')       p.set('dir',  curSort.dir);
     if (currentMediaId) p.set('track', currentMediaId);
     const qs = p.toString();
     return (qs ? `?${qs}` : location.pathname) + location.hash;
 }
 
+/** Like buildFilterUrl but overrides one filter key; no hash (for new-tab links). */
+function buildUrlWithFilter(key, value) {
+    const p = new URLSearchParams();
+    for (const [k, v] of Object.entries({ ...filterState, [key]: value })) {
+        if (v !== '' && v !== false) p.set(k, String(v));
+    }
+    if (sortState.field !== 'date_added') p.set('sort', sortState.field);
+    if (sortState.dir  !== 'desc')        p.set('dir',  sortState.dir);
+    const qs = p.toString();
+    return qs ? `?${qs}` : '/';
+}
+
 function pushFilters()    { history.pushState(null,    '', buildFilterUrl()); }
 function replaceFilters() { history.replaceState(null, '', buildFilterUrl()); }
+
+// ── Page titles ───────────────────────────────────────────────────────────
+
+const SITE_NAME = 'Audio Subreddits Archive';
+
+/** Returns a sort segment string for the posts list, or null if sort is default. */
+function postSortSegment() {
+    if (isRandomSort(sortState.field)) return 'Random';
+    if (sortState.field === 'date_added' && sortState.dir === 'desc') return null;
+    const labels = { date_added: 'Date added', date_uploaded: 'Date uploaded', upvotes: 'Upvotes', comments_count: 'Comments' };
+    const l = labels[sortState.field] || sortState.field;
+    return sortState.dir === 'asc' ? `${l} ↑` : l;
+}
+
+/** Returns a sort segment string for the audios list, or null if sort is default. */
+function audioSortSegment() {
+    if (isRandomSort(audiosSortState.field)) return 'Random';
+    if (audiosSortState.field === 'date_downloaded' && audiosSortState.dir === 'desc') return null;
+    const labels = { date_downloaded: 'Date downloaded', date_uploaded: 'Date uploaded', duration: 'Duration', filesize: 'File size', title: 'Title', post_count: 'Post count' };
+    const l = labels[audiosSortState.field] || audiosSortState.field;
+    return audiosSortState.dir === 'asc' ? `${l} ↑` : l;
+}
+
+function buildPostsTitle() {
+    const segs = [];
+    const { subreddit, category, tag, author, flair, favourites, search } = filterState;
+    if (subreddit)  segs.push(`r/${subreddit}`);
+    if (author)     segs.push(author);
+    if (category)   segs.push(category);
+    if (tag)        segs.push(tag);
+    if (flair)      segs.push(flair);
+    if (favourites) segs.push('Favourites');
+    if (search)     segs.push(`"${search}"`);
+    const s = postSortSegment();
+    if (s) segs.push(s);
+    return ['Post Results', ...segs, SITE_NAME].join(' | ');
+}
+
+function buildAudiosTitle() {
+    const segs = [];
+    const { source, tag, favourites } = audiosFilterState;
+    if (source)             segs.push(source);
+    if (tag)                segs.push(tag);
+    if (favourites)         segs.push('Favourites');
+    if (filterState.search) segs.push(`"${filterState.search}"`);
+    const s = audioSortSegment();
+    if (s) segs.push(s);
+    return ['Audio Results', ...segs, SITE_NAME].join(' | ');
+}
 
 function readFiltersFromUrl() {
     const p = new URLSearchParams(location.search);
@@ -210,8 +287,15 @@ function readFiltersFromUrl() {
     filterState.flair      = p.get('flair')       || '';
     filterState.favourites = p.get('favourites')  === 'true';
     filterState.search     = p.get('search')      || '';
-    if (p.has('sort')) sortState.field = p.get('sort');
-    if (p.has('dir'))  sortState.dir   = p.get('dir');
+    filterState.media      = p.get('media')       || '';
+    // Always reset to defaults so navigating back to a URL without sort/dir params works.
+    if (location.pathname === '/audios/') {
+        audiosSortState.field = p.get('sort') || 'date_downloaded';
+        audiosSortState.dir   = p.get('dir')  || 'desc';
+    } else {
+        sortState.field = p.get('sort') || 'date_added';
+        sortState.dir   = p.get('dir')  || 'desc';
+    }
 }
 
 function setFilter(key, value) { filterState[key] = value; pushFilters(); renderList(); }
@@ -220,6 +304,11 @@ function fChip(cls, text, key, value, tooltip) {
     const s = el('span', { class: `chip ${cls}`, title: tooltip });
     s.textContent = text;
     s.addEventListener('click', e => { e.stopPropagation(); setFilter(key, value); });
+    s.addEventListener('auxclick', e => {
+        if (e.button !== 1) return;
+        e.preventDefault(); e.stopPropagation();
+        window.open(buildUrlWithFilter(key, value), '_blank');
+    });
     return s;
 }
 
@@ -233,7 +322,7 @@ function init() {
     const overlay = el('div', { id: 'overlay' });
     overlay.hidden = true;
     overlay.addEventListener('click', e => { if (!e.target.closest('.overlay-inner')) closeOverlay(); });
-    document.body.append(overlay, createPlayerEl(), createHistoryPopup());
+    document.body.append(overlay, createPlayerEl(), createHistoryPopup(), createInfoPopup());
     initWaveSurfer();
     syncHistoryButtons();
     window.addEventListener('hashchange', onHashChange);
@@ -273,6 +362,11 @@ function init() {
         if (popup && !popup.hidden && !popup.contains(e.target) && e.target !== histBtn) {
             popup.hidden = true;
         }
+        const infoPopup = document.getElementById('player-info-popup');
+        const infoBtnEl = document.getElementById('player-info-btn');
+        if (infoPopup && !infoPopup.hidden && !infoPopup.contains(/** @type {Node} */ (e.target)) && e.target !== infoBtnEl) {
+            infoPopup.hidden = true;
+        }
         const openMenu      = document.querySelector('.audio-card-menu:not([hidden])');
         const parentMenuBtn = openMenu?.closest('.audio-card')?.querySelector('.audio-card-menu-btn');
         if (openMenu && !openMenu.contains(/** @type {Node} */ (e.target)) && e.target !== parentMenuBtn) {
@@ -282,9 +376,40 @@ function init() {
     fetchPosts();
 }
 
+function createVolumeControl() {
+    const wrap = el('div', { class: 'player-volume-wrap', title: 'Scroll or drag to change volume' });
+    const fill = el('div', { class: 'player-volume-fill' });
+    wrap.append(fill);
+
+    function setVol(v) {
+        _volLevel = Math.max(0, Math.min(1, v));
+        fill.style.width = `${_volLevel * 100}%`;
+        wavesurfer?.setVolume(_volLevel);
+    }
+
+    function volFromMouse(e) {
+        const rect = wrap.getBoundingClientRect();
+        return (e.clientX - rect.left) / rect.width;
+    }
+
+    let dragging = false;
+    wrap.addEventListener('mousedown', e => { e.preventDefault(); dragging = true; setVol(volFromMouse(e)); });
+    document.addEventListener('mousemove', e => { if (dragging) setVol(volFromMouse(e)); });
+    document.addEventListener('mouseup',   () => { dragging = false; });
+    wrap.addEventListener('wheel', e => {
+        e.preventDefault();
+        e.stopPropagation();
+        setVol(_volLevel + (e.deltaY < 0 ? 0.05 : -0.05));
+    }, { passive: false });
+
+    setVol(1.0);
+    return wrap;
+}
+
 function createPlayerEl() {
     const player  = el('div', { id: 'audio-player' });
     player.hidden = true;
+    player.addEventListener('wheel', e => e.preventDefault(), { passive: false });
 
     const closeBtn = el('button', { class: 'player-close' }, '×');
     closeBtn.addEventListener('click', () => {
@@ -301,8 +426,7 @@ function createPlayerEl() {
     playBtn.disabled = true;
     playBtn.addEventListener('click', () => wavesurfer?.playPause());
 
-    const volEl = el('input', { type: 'range', class: 'player-volume', id: 'player-volume', min: '0', max: '1', step: '0.05', value: '1' });
-    volEl.addEventListener('input', () => wavesurfer?.setVolume(parseFloat(volEl.value)));
+    const volEl = createVolumeControl();
 
     const prevBtn = el('button', { class: 'player-nav-btn', id: 'player-prev-btn', title: 'Previous' }, '⏮');
     prevBtn.disabled = true;
@@ -315,12 +439,15 @@ function createPlayerEl() {
     const histBtn = el('button', { class: 'player-nav-btn', id: 'player-hist-btn', title: 'History' }, '☰');
     histBtn.addEventListener('click', toggleHistoryPopup);
 
+    const infoBtn = el('button', { class: 'player-nav-btn', id: 'player-info-btn', title: 'Audio info' }, 'ℹ');
+    infoBtn.addEventListener('click', toggleInfoPopup);
+
     const rightControls = el('div', { class: 'player-right-controls' });
     rightControls.append(prevBtn, nextBtn, histBtn);
 
     const topRow = el('div', { class: 'player-top-row' });
     topRow.append(
-        closeBtn, playBtn, volEl,
+        closeBtn, playBtn, infoBtn, volEl,
         el('span', { id: 'player-label', class: 'player-label' }),
         el('span', { id: 'player-time',  class: 'player-time' }),
         rightControls,
@@ -335,6 +462,26 @@ function createPlayerEl() {
 
 // ── Data ─────────────────────────────────────────────────────────────────
 
+async function refreshData(btn) {
+    if (btn) { btn.disabled = true; btn.classList.add('refreshing'); }
+    try {
+        if (location.pathname === '/audios/') {
+            const res = await fetch('/api/media');
+            if (res.ok) allMedia = await res.json();
+        } else {
+            const res = await fetch('/api/posts');
+            if (res.ok) {
+                allPosts = await res.json();
+                detailCache = {};
+                buildFilterOptions();
+                buildMediaPostCount();
+            }
+        }
+        renderView();
+    } catch {}
+    if (btn) { btn.disabled = false; btn.classList.remove('refreshing'); }
+}
+
 async function fetchPosts() {
     document.getElementById('list-view').innerHTML = '<p class="loading">Loading…</p>';
     try {
@@ -342,6 +489,7 @@ async function fetchPosts() {
         allPosts = await res.json();
         console.debug("posts:", allPosts);
         buildFilterOptions();
+        buildMediaPostCount();
         renderView();
         onHashChange();
         await restoreTrackFromUrl();
@@ -377,6 +525,15 @@ function findMediaInPosts(mediaId) {
 
 // ── Filter options ────────────────────────────────────────────────────────
 
+function buildMediaPostCount() {
+    mediaPostCount = {};
+    for (const post of allPosts) {
+        for (const mediaId of Object.keys(post.media || {})) {
+            mediaPostCount[mediaId] = (mediaPostCount[mediaId] || 0) + 1;
+        }
+    }
+}
+
 function buildFilterOptions() {
     const s = { subreddits: new Set(), categories: new Set(), tags: new Set(), authors: new Set(), flairs: new Set() };
     for (const p of allPosts) {
@@ -398,7 +555,7 @@ function buildFilterOptions() {
 // ── Filtering & sorting ───────────────────────────────────────────────────
 
 function applyFilters(posts) {
-    const { subreddit, category, tag, author, flair, favourites, search } = filterState;
+    const { subreddit, category, tag, author, flair, favourites, search, media } = filterState;
     const q = search.toLowerCase();
     let out = posts.filter(p => {
         if (subreddit  && p.subreddit !== subreddit) return false;
@@ -407,11 +564,16 @@ function applyFilters(posts) {
         if (author     && p.author    !== author)    return false;
         if (flair      && p.flair     !== flair)     return false;
         if (favourites && !p.user_favourited)        return false;
+        if (media      && !(p.media || {})[media])   return false;
         if (q && !p.title_raw?.toLowerCase().includes(q) && !p.author?.toLowerCase().includes(q)) return false;
         return true;
     });
     const { field, dir } = sortState;
-    out.sort((a, b) => {
+    if (isRandomSort(field)) {
+        const rand = mulberry32(randomSeed(field));
+        const keys = new Map(out.map(p => [p, rand()]));
+        out.sort((a, b) => dir === 'asc' ? keys.get(a) - keys.get(b) : keys.get(b) - keys.get(a));
+    } else out.sort((a, b) => {
         const av = a[field] ?? '', bv = b[field] ?? '';
         if (av < bv) return dir === 'asc' ? -1 : 1;
         if (av > bv) return dir === 'asc' ?  1 : -1;
@@ -424,7 +586,8 @@ function applyFilters(posts) {
 
 function onHashChange() {
     const hash = location.hash;
-    if (hash.startsWith('#post-')) openOverlay(hash.slice(6));
+    if (hash.startsWith('#post-'))  openOverlay(hash.slice(6));
+    else if (hash.startsWith('#audio-')) openAudioOverlayById(hash.slice(7));
     else _hideOverlay();
 }
 
@@ -432,11 +595,23 @@ function _hideOverlay() {
     document.body.classList.remove('no-scroll');
     document.getElementById('overlay').hidden = true;
     window.scrollTo(0, savedScroll);
+    document.title = location.pathname === '/audios/' ? buildAudiosTitle() : buildPostsTitle();
 }
 
 function closeOverlay() {
-    if (location.hash.startsWith('#post-')) history.back();
-    else _hideOverlay();
+    const hash = location.hash;
+    if (hash.startsWith('#post-') || hash.startsWith('#audio-')) {
+        if (_hashPresentOnLoad) {
+            // No back-entry exists; strip hash in-place instead of going back.
+            _hashPresentOnLoad = false;
+            history.replaceState(null, '', location.pathname + location.search);
+            _hideOverlay();
+        } else {
+            history.back();
+        }
+    } else {
+        _hideOverlay();
+    }
 }
 
 // ── List view ─────────────────────────────────────────────────────────────
@@ -447,6 +622,7 @@ function renderView() {
 }
 
 async function renderAudios() {
+    document.title = buildAudiosTitle();
     const lv = document.getElementById('list-view');
     let main = lv.querySelector('.main');
     if (!main || lv.dataset.view !== 'audios') {
@@ -455,6 +631,8 @@ async function renderAudios() {
         lv.append(renderHeader(), renderAudiosSidebar());
         main = el('div', { class: 'main' });
         lv.append(main);
+    } else {
+        _syncControls(lv);
     }
     if (allMedia === null) {
         main.innerHTML = '<p class="loading">Loading…</p>';
@@ -475,11 +653,34 @@ function extractDomain(url) {
     catch { return ''; }
 }
 
+const NAME_COLORS = [
+    { bg: '#1a2e2e', text: '#6fb3b3', border: '#2e4a4a' }, // teal
+    { bg: '#1a2535', text: '#7ab8d4', border: '#2a3a50' }, // blue
+    { bg: '#2a1a35', text: '#a87fd4', border: '#3d2a50' }, // purple
+    { bg: '#1a2e1a', text: '#6db86d', border: '#2e4a2e' }, // green
+    { bg: '#2e1a1a', text: '#d47a7a', border: '#4a2e2e' }, // red
+    { bg: '#2a2510', text: '#c8a83a', border: '#4a3f1e' }, // gold
+    { bg: '#1a1a35', text: '#8080d4', border: '#2a2a50' }, // indigo
+    { bg: '#2e1a2e', text: '#c47ab8', border: '#4a2a4a' }, // magenta
+];
+
+/** @param {string} name */
+function nameColor(name) {
+    let h = 0;
+    for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) >>> 0;
+    return NAME_COLORS[h % NAME_COLORS.length];
+}
+
+/** @param {MediaEntry} entry @returns {string} */
+function entrySource(entry) {
+    return entry.extractor || extractDomain(entry.url || '') || '';
+}
+
 function buildAudiosFilterOptions() {
     const sources = new Set();
     const tags    = new Set();
     for (const entry of Object.values(allMedia || {})) {
-        const d = extractDomain(entry.url || '');
+        const d = entrySource(entry);
         if (d) sources.add(d);
     }
     for (const i of Object.values(mediaInteract)) {
@@ -550,6 +751,7 @@ function renderAudiosSidebar() {
 }
 
 function renderAudiosList(main) {
+    document.title = buildAudiosTitle();
     const entries   = applyAudiosFilters(Object.entries(allMedia));
     const total     = Object.keys(allMedia).length;
     const countText = entries.length === total ? `${total} audios` : `${entries.length} of ${total} audios`;
@@ -569,7 +771,7 @@ function applyAudiosFilters(entries) {
         : entries.slice();
 
     if (audiosFilterState.source)
-        out = out.filter(([, e]) => extractDomain(e.url || '') === audiosFilterState.source);
+        out = out.filter(([, e]) => entrySource(e) === audiosFilterState.source);
     if (audiosFilterState.tag)
         out = out.filter(([id]) => (mediaInteract[id]?.tags || []).includes(audiosFilterState.tag));
     if (audiosFilterState.favourites)
@@ -583,7 +785,16 @@ function applyAudiosFilters(entries) {
         out = out.filter(([, e]) => (e.duration ?? 0) <= max);
     }
     const { field, dir } = audiosSortState;
-    out.sort(([, a], [, b]) => {
+    if (isRandomSort(field)) {
+        const rand = mulberry32(randomSeed(field));
+        const keys = new Map(out.map(e => [e, rand()]));
+        out.sort((a, b) => dir === 'asc' ? keys.get(a) - keys.get(b) : keys.get(b) - keys.get(a));
+    } else if (field === 'post_count') {
+        out.sort(([idA], [idB]) => {
+            const av = mediaPostCount[idA] || 0, bv = mediaPostCount[idB] || 0;
+            return dir === 'asc' ? av - bv : bv - av;
+        });
+    } else out.sort(([, a], [, b]) => {
         const av = a[field] ?? '';
         const bv = b[field] ?? '';
         if (av < bv) return dir === 'asc' ? -1 : 1;
@@ -600,7 +811,8 @@ function renderAudioCard(mediaId, entry) {
 
     // — top row: play · title · fav · tags · menu ————————————————————————————
     const topRow  = el('div', { class: 'audio-card-top' });
-    const playBtn = el('button', { class: 'track-btn', title: entry.title || mediaId }, '▶');
+    const playTitle = (entry.title || mediaId) + (entry.filename ? '\n' + entry.filename : '');
+    const playBtn = el('button', { class: 'track-btn', title: playTitle }, '▶');
     if (playFn) { playBtn.addEventListener('click', e => { e.stopPropagation(); playFn(); }); }
     else { playBtn.disabled = true; playBtn.title = 'No local file'; }
 
@@ -623,40 +835,59 @@ function renderAudioCard(mediaId, entry) {
     topRow.append(playBtn, titleEl, favBtn, renderAudioTags(mediaId), menuBtn, menu);
     card.append(topRow);
 
-    // — meta row: source · duration · date ——————————————————————————————————
+    // — meta row: source · author · duration · uploaded · downloaded ————————
     const metaRow = el('div', { class: 'audio-card-meta' });
-    const domain  = extractDomain(entry.url || '');
-    if (domain) {
-        const chip = el('span', { class: 'chip chip-src', title: 'Filter by source' }, domain);
+    const source  = entrySource(entry);
+    if (source) {
+        const chip = el('span', { class: 'chip chip-src', title: 'Filter by source' }, source);
+        const sc = nameColor(source);
+        chip.style.setProperty('--sub-bg',     sc.bg);
+        chip.style.setProperty('--sub-text',   sc.text);
+        chip.style.setProperty('--sub-border', sc.border);
         chip.addEventListener('click', e => {
             e.stopPropagation();
-            audiosFilterState.source = domain;
+            audiosFilterState.source = source;
             const m = document.querySelector('#list-view .main');
             if (m) renderAudiosList(m);
         });
         metaRow.append(chip);
     }
+    if (entry.author) metaRow.append(el('span', { class: 'audio-meta-item' }, entry.author));
     if (entry.duration != null) metaRow.append(el('span', { class: 'audio-meta-item' }, fmtTime(entry.duration)));
-    if (entry.date_downloaded) metaRow.append(el('span', { class: 'audio-meta-item' }, entry.date_downloaded.slice(0, 10)));
+    const postCount = mediaPostCount[mediaId] || 0;
+    if (postCount > 0) {
+        const badge = el('span', { class: 'audio-post-count', title: 'Posts referencing this audio' }, `${postCount} post${postCount === 1 ? '' : 's'}`);
+        badge.addEventListener('click', e => { e.stopPropagation(); goToPostsByMedia(mediaId); });
+        metaRow.append(badge);
+    }
+    if (entry.date_uploaded) metaRow.append(el('span', { class: 'audio-meta-item', title: `Uploaded: ${entry.date_uploaded}` }, timeAgo(entry.date_uploaded)));
+    if (entry.date_downloaded) metaRow.append(el('span', { class: 'audio-meta-item', title: `Downloaded: ${entry.date_downloaded}` }, timeAgo(entry.date_downloaded)));
     card.append(metaRow);
 
     // — URL ——————————————————————————————————————————————————————————————————
     if (entry.url) {
-        const urlLink = el('a', { class: 'audio-card-url', href: entry.url, target: '_blank', rel: 'noopener' });
-        urlLink.textContent = entry.url;
-        urlLink.addEventListener('click', e => e.stopPropagation());
-        card.append(urlLink);
+        const urlRow  = el('div', { class: 'audio-card-url-row' });
+        const openBtn = el('button', { class: 'audio-url-open-btn', title: 'Open URL' }, '↗');
+        openBtn.addEventListener('click', e => { e.stopPropagation(); window.open(entry.url, '_blank', 'noopener'); });
+        urlRow.append(openBtn, el('span', { class: 'audio-card-url' }, entry.url));
+        card.append(urlRow);
     }
 
     // — Description (collapsed, click to expand) —————————————————————————————
     if (entry.description) {
         const desc = el('div', { class: 'audio-card-desc collapsed' });
         desc.textContent = entry.description;
+        linkifyTimestamps(desc);
         desc.addEventListener('click', e => { e.stopPropagation(); desc.classList.toggle('collapsed'); });
         card.append(desc);
     }
 
     card.addEventListener('click', () => openAudioOverlay(mediaId, entry));
+    card.addEventListener('auxclick', e => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        window.open(`/audios/#audio-${mediaId}`, '_blank');
+    });
     return card;
 }
 
@@ -668,8 +899,8 @@ function renderAudioMenu(mediaId, entry) {
         srcLink.addEventListener('click', e => e.stopPropagation());
         menu.append(srcLink);
     }
-    const postsBtn = el('button', { class: 'audio-card-menu-item', title: 'Coming soon' }, 'Posts referenced in');
-    postsBtn.disabled = true;
+    const postsBtn = el('button', { class: 'audio-card-menu-item', title: 'Show posts that use this audio' }, 'Posts referenced in');
+    postsBtn.addEventListener('click', e => { e.stopPropagation(); menu.hidden = true; goToPostsByMedia(mediaId); });
     const archiveBtn = el('button', { class: 'audio-card-menu-item audio-card-menu-archive' }, 'Archive');
     archiveBtn.addEventListener('click', e => { e.stopPropagation(); menu.hidden = true; archiveMedia(mediaId); });
     menu.append(postsBtn, archiveBtn);
@@ -682,12 +913,25 @@ function openAudioMenu(menu, menuBtn) {
 }
 
 function openAudioOverlay(mediaId, entry) {
+    location.hash = `#audio-${mediaId}`;
+}
+
+async function openAudioOverlayById(mediaId) {
+    if (allMedia === null) {
+        try {
+            const res = await fetch('/api/media');
+            allMedia = await res.json();
+        } catch { return; }
+    }
+    const entry = allMedia[mediaId];
+    if (!entry) { _hideOverlay(); return; }
     savedScroll = window.scrollY;
     document.body.classList.add('no-scroll');
     const overlay = document.getElementById('overlay');
     overlay.innerHTML = '';
     overlay.hidden = false;
     overlay.append(renderAudioOverlay(mediaId, entry));
+    document.title = `Audio | ${entry.title || mediaId} | ${SITE_NAME}`;
 }
 
 function renderAudioOverlay(mediaId, entry) {
@@ -710,8 +954,16 @@ function renderAudioOverlay(mediaId, entry) {
 
     const body    = el('div', { class: 'audio-popup-body' });
     const metaRow = el('div', { class: 'audio-popup-meta' });
-    const domain  = extractDomain(entry.url || '');
-    if (domain) metaRow.append(el('span', { class: 'chip chip-src' }, domain));
+    const popupSrc = entrySource(entry);
+    if (popupSrc) {
+        const popupChip = el('span', { class: 'chip chip-src' }, popupSrc);
+        const pc = nameColor(popupSrc);
+        popupChip.style.setProperty('--sub-bg',     pc.bg);
+        popupChip.style.setProperty('--sub-text',   pc.text);
+        popupChip.style.setProperty('--sub-border', pc.border);
+        metaRow.append(popupChip);
+    }
+    if (entry.author) metaRow.append(el('span', { class: 'audio-meta-item' }, entry.author));
     if (entry.duration != null) metaRow.append(el('span', { class: 'audio-meta-item' }, fmtTime(entry.duration)));
     if (entry.filename) {
         const dot = entry.filename.lastIndexOf('.');
@@ -719,14 +971,26 @@ function renderAudioOverlay(mediaId, entry) {
         if (ext) metaRow.append(el('span', { class: 'chip chip-filetype' }, ext));
     }
     if (entry.filesize != null) metaRow.append(el('span', { class: 'audio-meta-item' }, fmtSize(entry.filesize)));
-    if (entry.date_downloaded) metaRow.append(el('span', { class: 'audio-meta-item' }, entry.date_downloaded.slice(0, 10)));
+    if (entry.date_uploaded) metaRow.append(el('span', { class: 'audio-meta-item', title: `Uploaded: ${entry.date_uploaded}` }, timeAgo(entry.date_uploaded)));
+    if (entry.date_downloaded) metaRow.append(el('span', { class: 'audio-meta-item', title: `Downloaded: ${entry.date_downloaded}` }, timeAgo(entry.date_downloaded)));
     body.append(metaRow, renderAudioPopupFavRow(mediaId, interact));
-    if (entry.description) body.append(Object.assign(el('div', { class: 'audio-popup-desc' }), { textContent: entry.description }));
+    if (entry.description) {
+        const descEl = el('div', { class: 'audio-popup-desc' });
+        descEl.textContent = entry.description;
+        linkifyTimestamps(descEl);
+        body.append(descEl);
+    }
 
     const footer   = el('div', { class: 'audio-popup-footer' });
-    const postsBtn = el('button', { class: 'audio-action-btn', title: 'Coming soon' }, 'Posts referenced in');
-    postsBtn.disabled = true;
-    if (entry.url) footer.append(Object.assign(el('a', { class: 'audio-popup-url', href: entry.url, target: '_blank', rel: 'noopener' }), { textContent: entry.url }));
+    const postsBtn = el('button', { class: 'audio-action-btn', title: 'Show posts that use this audio' }, 'Posts referenced in');
+    postsBtn.addEventListener('click', () => goToPostsByMedia(mediaId));
+    if (entry.url) {
+        const urlRow  = el('div', { class: 'audio-popup-url-row' });
+        const openBtn = el('button', { class: 'audio-url-open-btn', title: 'Open URL' }, '↗');
+        openBtn.addEventListener('click', () => window.open(entry.url, '_blank', 'noopener'));
+        urlRow.append(openBtn, el('span', { class: 'audio-popup-url' }, entry.url));
+        footer.append(urlRow);
+    }
     if (entry.filename) footer.append(el('div', { class: 'audio-popup-filename' }, entry.filename));
     footer.append(postsBtn);
 
@@ -752,7 +1016,7 @@ async function archiveMedia(mediaId) {
     if (!res.ok) { alert('Archive failed.'); return; }
     delete allMedia[mediaId];
     const overlay = document.getElementById('overlay');
-    if (!overlay.hidden) { _hideOverlay(); document.body.classList.remove('no-scroll'); }
+    if (!overlay.hidden) closeOverlay();
     const m = document.querySelector('#list-view .main');
     if (m) renderAudiosList(m);
 }
@@ -783,6 +1047,7 @@ function renderAudioTags(mediaId) {
 }
 
 function renderList() {
+    document.title = buildPostsTitle();
     const lv = document.getElementById('list-view');
     const filtered  = applyFilters(allPosts);
     const countText = filtered.length === allPosts.length
@@ -811,7 +1076,7 @@ function _syncControls(lv) {
     if (searchEl && document.activeElement !== searchEl) searchEl.value = filterState.search;
     const curSort = location.pathname === '/audios/' ? audiosSortState : sortState;
     const sortSel = lv.querySelector('.sort-select');
-    if (sortSel) sortSel.value = curSort.field;
+    if (sortSel) sortSel.value = isRandomSort(curSort.field) ? 'random' : curSort.field;
     const dirBtn = lv.querySelector('.dir-btn');
     if (dirBtn) dirBtn.textContent = curSort.dir === 'desc' ? '↓' : '↑';
     for (const sel of lv.querySelectorAll('select[data-filter-key]')) {
@@ -819,12 +1084,24 @@ function _syncControls(lv) {
     }
     const favCheck = lv.querySelector('.fav-toggle input');
     if (favCheck) favCheck.checked = filterState.favourites;
+    for (const inp of lv.querySelectorAll('input[data-filter-key]')) {
+        if (document.activeElement !== inp) /** @type {HTMLInputElement} */ (inp).value = filterState[inp.dataset.filterKey] || '';
+    }
+}
+
+/** Navigate to the posts view filtered to posts that reference the given media_id. */
+function goToPostsByMedia(mediaId) {
+    filterState = { subreddit: '', category: '', tag: '', author: '', flair: '', favourites: false, search: '', media: mediaId };
+    const p = new URLSearchParams({ media: mediaId });
+    history.pushState(null, '', `/?${p.toString()}`);
+    _hideOverlay();
+    renderView();
 }
 
 function renderNav() {
     const nav      = el('nav', { class: 'site-nav' });
     const isAudios = location.pathname === '/audios/';
-    for (const { label, href } of [{ label: 'Home', href: '/' }, { label: 'Audios', href: '/audios/' }]) {
+    for (const { label, href } of [{ label: 'Reddit Posts', href: '/' }, { label: 'Audios', href: '/audios/' }]) {
         const active = href === '/audios/' ? isAudios : !isAudios;
         const tab = el('a', { href, class: 'nav-tab' + (active ? ' active' : '') }, label);
         tab.addEventListener('click', e => { e.preventDefault(); history.pushState({}, '', href); renderView(); });
@@ -838,9 +1115,9 @@ function renderHeader() {
     const isAudios = location.pathname === '/audios/';
     const curSort  = isAudios ? audiosSortState : sortState;
     const sortOpts = isAudios
-        ? [['duration', 'Duration'], ['filesize', 'File size'], ['date_downloaded', 'Date downloaded'], ['title', 'Title']]
-        : [['date_added', 'Date added'], ['date_uploaded', 'Date uploaded'], ['upvotes', 'Upvotes']];
-    header.append(el('h1', { class: 'site-title' }, 'Audio Archive'), renderNav());
+        ? [['date_downloaded', 'Date downloaded'], ['date_uploaded', 'Date uploaded'], ['duration', 'Duration'], ['filesize', 'File size'], ['title', 'Title'], ['post_count', 'Post count'], ['random', 'Random']]
+        : [['date_added', 'Date added'], ['date_uploaded', 'Date uploaded'], ['upvotes', 'Upvotes'], ['comments_count', 'Comments'], ['random', 'Random']];
+    header.append(el('h1', { class: 'site-title' }, 'Audio Subreddits Archive'), renderNav());
 
     const search = el('input', { type: 'text', class: 'search-input', placeholder: isAudios ? 'Search title, description, url…' : 'Search title or author…' });
     search.value = filterState.search;
@@ -849,16 +1126,22 @@ function renderHeader() {
     const sortSel = el('select', { class: 'sort-select' });
     for (const [val, lbl] of sortOpts) {
         const opt = el('option', { value: val }, lbl);
-        if (curSort.field === val) opt.selected = true;
+        if (isRandomSort(curSort.field) ? val === 'random' : curSort.field === val) opt.selected = true;
         sortSel.append(opt);
     }
-    sortSel.addEventListener('change', e => { curSort.field = e.target.value; if (!isAudios) pushFilters(); renderView(); });
+    sortSel.addEventListener('change', e => {
+        curSort.field = e.target.value === 'random' ? newRandomField() : e.target.value;
+        pushFilters();
+        renderView();
+    });
 
     const dirBtn = el('button', { class: 'dir-btn' }, curSort.dir === 'desc' ? '↓' : '↑');
-    dirBtn.addEventListener('click', () => { curSort.dir = curSort.dir === 'desc' ? 'asc' : 'desc'; if (!isAudios) pushFilters(); renderView(); });
+    dirBtn.addEventListener('click', () => { curSort.dir = curSort.dir === 'desc' ? 'asc' : 'desc'; pushFilters(); renderView(); });
 
     const controls = el('div', { class: 'header-controls' });
-    controls.append(search, sortSel, dirBtn);
+    const refreshBtn = el('button', { class: 'refresh-btn', title: 'Refresh' }, '↻');
+    refreshBtn.addEventListener('click', () => refreshData(refreshBtn));
+    controls.append(search, sortSel, dirBtn, refreshBtn);
     header.append(controls);
     return header;
 }
@@ -872,9 +1155,22 @@ function renderSidebar() {
         makeFilterSelect('Author',    'author',     filterOptions.authors),
         makeFilterSelect('Tag',       'tag',        filterOptions.tags),
         makeFavFilter(),
+        makeMediaFilter(),
         makeResetBtn(),
     );
     return sidebar;
+}
+
+function makeMediaFilter() {
+    const group = el('div', { class: 'filter-group' });
+    group.append(el('label', {}, 'Audio ID'));
+    const input = el('input', { type: 'text', class: 'media-id-input', placeholder: 'Paste media ID…', 'data-filter-key': 'media' });
+    input.value = filterState.media;
+    const apply = () => { filterState.media = input.value.trim(); pushFilters(); renderList(); };
+    input.addEventListener('keydown', e => { if (e.key === 'Enter') apply(); });
+    input.addEventListener('blur', apply);
+    group.append(input);
+    return group;
 }
 
 function makeFilterSelect(labelText, key, options) {
@@ -906,7 +1202,7 @@ function makeFavFilter() {
 function makeResetBtn() {
     const btn = el('button', { class: 'reset-btn' }, 'Reset filters');
     btn.addEventListener('click', () => {
-        filterState = { subreddit: '', category: '', tag: '', author: '', flair: '', favourites: false, search: '' };
+        filterState = { subreddit: '', category: '', tag: '', author: '', flair: '', favourites: false, search: '', media: '' };
         pushFilters();
         renderList();
     });
@@ -918,9 +1214,27 @@ function makeResetBtn() {
 function renderCardMeta(post) {
     const meta = el('div', { class: 'card-meta' });
     const sub  = el('span', { class: 'chip chip-sub', title: 'Filter by subreddit' }, `r/${post.subreddit || '?'}`);
-    if (post.subreddit) sub.addEventListener('click', e => { e.stopPropagation(); setFilter('subreddit', post.subreddit); });
+    if (post.subreddit) {
+        const c = nameColor(post.subreddit);
+        sub.style.setProperty('--sub-bg',     c.bg);
+        sub.style.setProperty('--sub-text',   c.text);
+        sub.style.setProperty('--sub-border', c.border);
+        sub.addEventListener('click', e => { e.stopPropagation(); setFilter('subreddit', post.subreddit); });
+        sub.addEventListener('auxclick', e => {
+            if (e.button !== 1) return;
+            e.preventDefault(); e.stopPropagation();
+            window.open(buildUrlWithFilter('subreddit', post.subreddit), '_blank');
+        });
+    }
     const auth = el('span', { class: 'meta-author', title: 'Filter by author' }, post.author || '');
-    if (post.author) auth.addEventListener('click', e => { e.stopPropagation(); setFilter('author', post.author); });
+    if (post.author) {
+        auth.addEventListener('click', e => { e.stopPropagation(); setFilter('author', post.author); });
+        auth.addEventListener('auxclick', e => {
+            if (e.button !== 1) return;
+            e.preventDefault(); e.stopPropagation();
+            window.open(buildUrlWithFilter('author', post.author), '_blank');
+        });
+    }
     meta.append(
         sub,
         el('span', { class: 'meta-sep' }, '·'),
@@ -928,7 +1242,9 @@ function renderCardMeta(post) {
         el('span', { class: 'meta-sep' }, '·'),
         el('span', { class: 'meta-upvotes' }, `↑ ${(post.upvotes || 0).toLocaleString()}`),
         el('span', { class: 'meta-sep' }, '·'),
-        el('span', {}, (post.date_uploaded || '').slice(0, 10)),
+        el('span', { title: `Uploaded: ${post.date_uploaded}` }, (post.date_uploaded || '').slice(0, 10)),
+        el('span', { class: 'meta-sep' }, '·'),
+        el('span', { title: `Downloaded: ${post.date_added}` }, timeAgo(post.date_added)),
     );
     return meta;
 }
@@ -943,11 +1259,38 @@ function renderCardChips(post) {
 }
 
 function renderCard(post) {
-    const card    = el('div', { class: 'card', 'data-id': post.post_id });
+    const card = el('div', { class: 'card', 'data-id': post.post_id });
     card.addEventListener('click', () => { location.hash = `#post-${post.post_id}`; });
-    const actions = el('div', { class: 'card-actions' });
-    if (post.user_favourited) actions.append(el('span', { class: 'fav-dot' }, '♥'));
-    card.append(renderCardMeta(post), el('h2', { class: 'card-title', title: post.title_raw }, post.title || post.title_raw), renderCardChips(post), renderCardTracks(post), actions);
+    card.addEventListener('auxclick', e => {
+        if (e.button !== 1) return;
+        e.preventDefault();
+        window.open(buildFilterUrl().split('#')[0] + `#post-${post.post_id}`, '_blank');
+    });
+
+    const descEl = el('div', { class: 'card-desc' });
+    descEl.hidden = true;
+    descEl.addEventListener('click', e => { e.stopPropagation(); descEl.classList.toggle('expanded'); });
+
+    const commentsEl = el('span', { class: 'card-comments' });
+    if (post.comments_count) commentsEl.textContent = `💬 ${post.comments_count}`;
+    else commentsEl.hidden = true;
+
+    const bottom = el('div', { class: 'card-bottom' });
+    bottom.append(renderCardTracks(post));
+    if (post.user_favourited) bottom.append(el('span', { class: 'fav-dot' }, '♥'));
+    bottom.append(commentsEl);
+
+    card.append(
+        renderCardMeta(post),
+        el('h2', { class: 'card-title', title: post.title_raw }, post.title || post.title_raw),
+        renderCardChips(post),
+        descEl,
+        bottom,
+    );
+
+    if (detailCache[post.post_id]) loadCardDetail(card);
+    else getCardObserver().observe(card);
+
     return card;
 }
 
@@ -971,6 +1314,7 @@ async function openOverlay(id) {
 }
 
 function renderOverlay(post) {
+    document.title = `Post | ${post.title || post.title_raw} | ${SITE_NAME}`;
     const overlay  = document.getElementById('overlay');
     overlay.innerHTML = '';
     const inner    = el('div', { class: 'overlay-inner' });
@@ -1003,7 +1347,8 @@ function renderPostHeader(post) {
         el('a', { class: 'post-author', href: post.url || '#', target: '_blank' }, post.author || ''),
         el('span', {}, `r/${post.subreddit || '?'}`),
         el('span', {}, `↑ ${(post.upvotes || 0).toLocaleString()}`),
-        el('span', {}, post.date_uploaded || ''),
+        el('span', { title: `Uploaded: ${post.date_uploaded}` }, post.date_uploaded || ''),
+        el('span', { title: `Downloaded: ${post.date_added}` }, timeAgo(post.date_added)),
     );
     const chips = el('div', { class: 'post-chips' });
     if (post.category) chips.append(el('span', { class: 'chip chip-cat' }, post.category));
@@ -1032,13 +1377,15 @@ function rawToSrc(raw) {
  */
 function buildTracks(postId, media) {
     return Object.entries(media).map(([mid, entry]) => ({
-        src:   rawToSrc(`media/${entry.filename}`),
-        title: entry.title || mid,
+        src:      rawToSrc(`media/${entry.filename}`),
+        title:    entry.title || mid,
+        filename: entry.filename || '',
     }));
 }
 
 function makeTrackBtn(track) {
-    const btn = el('button', { class: 'track-btn', title: track.title }, '▶');
+    const title = track.filename ? `${track.title}\n${track.filename}` : track.title;
+    const btn = el('button', { class: 'track-btn', title }, '▶');
     btn.addEventListener('click', e => { e.stopPropagation(); playTrack(track.src, track.title); });
     return btn;
 }
@@ -1062,29 +1409,38 @@ function renderCardTracks(post) {
         });
         row.append(expandBtn);
     }
-    section.append(el('span', { class: 'track-count' }, String(tracks.length)), row);
+    section.append(row);
     return section;
 }
 
-function renderPostBodyHtml(post) {
-    const container = el('div', { class: 'post-body' });
-    container.innerHTML = post.body_html || '';
-    const links = container.querySelectorAll('a.media-link');
-    console.log(`[body] found ${links.length} a.media-link elements in post ${post.post_id}`);
-    for (const a of links) {
+function processMediaLinks(container, filenameToTitle = {}) {
+    for (const a of container.querySelectorAll('a.media-link')) {
         const raw = a.getAttribute('data-local-media-src');
-        console.log(`[body] link href="${a.href}" data-local-media-src="${raw}"`);
         const btn = el('button', { class: 'body-audio-btn' }, `▶ ${a.textContent.trim() || 'Listen'}`);
         if (raw) {
-            const src   = rawToSrc(raw);
-            const name  = raw.split('/').pop().replace(/^(?:\[.*?\]\s*)+/, '').trim();
-            btn.addEventListener('click', () => playTrack(src, name || raw.split('/').pop()));
+            const src        = rawToSrc(raw);
+            const filename   = raw.split('/').pop();
+            const name       = (filename || '').replace(/^(?:\[.*?\]\s*)+/, '').trim();
+            const audioTitle = filenameToTitle[filename] || '';
+            btn.title = audioTitle ? `${audioTitle}\n${filename}` : (filename || '');
+            btn.addEventListener('click', () => playTrack(src, name || filename));
         } else {
             btn.disabled = true;
             btn.title    = 'Audio not yet downloaded';
         }
         a.replaceWith(btn);
     }
+}
+
+function renderPostBodyHtml(post) {
+    const container = el('div', { class: 'post-body' });
+    container.innerHTML = post.body_html || '';
+    const filenameToTitle = Object.fromEntries(
+        Object.values(post.media || {}).filter(e => e.filename && e.title).map(e => [e.filename, e.title])
+    );
+    console.log(`[body] found ${container.querySelectorAll('a.media-link').length} a.media-link elements in post ${post.post_id}`);
+    processMediaLinks(container, filenameToTitle);
+    linkifyTimestamps(container);
     return container;
 }
 
@@ -1179,8 +1535,13 @@ function renderCommentNode(c, depth) {
         el('span', { class: 'comment-score'  }, `↑ ${c.score ?? c.upvotes ?? 0}`),
     );
     const body = el('div', { class: 'comment-body' });
-    if (c.body_html) body.innerHTML = c.body_html;
-    else body.textContent = c.body || '';
+    if (c.body_html) {
+        body.innerHTML = c.body_html;
+        processMediaLinks(body);
+    } else {
+        body.textContent = c.body || '';
+    }
+    linkifyTimestamps(body);
     node.append(header, body);
     if (c.replies?.length) {
         const replies = el('div', { class: 'comment-replies' });
@@ -1244,6 +1605,84 @@ function fmtSize(bytes) {
     return `${Math.round(bytes / 1e3)} KB`;
 }
 
+/** Mulberry32 seeded PRNG. @param {number} seed @returns {() => number} */
+function mulberry32(seed) {
+    let s = seed >>> 0;
+    return () => {
+        s += 0x6D2B79F5;
+        let t = Math.imul(s ^ s >>> 15, 1 | s);
+        t = t + Math.imul(t ^ t >>> 7, 61 | t) ^ t;
+        return ((t ^ t >>> 14) >>> 0) / 4294967296;
+    };
+}
+
+/** @param {string} field @returns {boolean} */
+function isRandomSort(field) { return field === 'random' || field.startsWith('random_'); }
+
+/** Generate a new seeded random field string. */
+function newRandomField() { return 'random_' + (Math.random() * 2 ** 31 | 0); }
+
+/** Extract seed from a random field string. @param {string} field @returns {number} */
+function randomSeed(field) { return parseInt(field.slice(7)) || 0; }
+
+/** @param {string} dateStr  "YYYY-MM-DD HH:MM:SS" or "YYYY-MM-DD HH:MM" */
+function timeAgo(dateStr) {
+    if (!dateStr) return '';
+    const d = new Date(dateStr.replace(' ', 'T'));
+    if (isNaN(d.getTime())) return dateStr.slice(0, 10);
+    const secs = (Date.now() - d.getTime()) / 1000;
+    if (secs < 60)          return 'just now';
+    if (secs < 3600)        return `${Math.floor(secs / 60)}m ago`;
+    if (secs < 86400)       return `${Math.floor(secs / 3600)}h ago`;
+    if (secs < 86400 * 30)  return `${Math.floor(secs / 86400)}d ago`;
+    if (secs < 86400 * 365) return `${Math.floor(secs / (86400 * 30))}mo ago`;
+    return `${Math.floor(secs / (86400 * 365))}y ago`;
+}
+
+/** @param {string} html @returns {string} */
+function htmlToText(html) {
+    const div = document.createElement('div');
+    div.innerHTML = html;
+    div.querySelectorAll('a.media-link').forEach(a => a.remove());
+    return (div.textContent || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+}
+
+function getCardObserver() {
+    if (!_cardObserver) {
+        _cardObserver = new IntersectionObserver((entries) => {
+            for (const entry of entries) {
+                if (!entry.isIntersecting) continue;
+                _cardObserver.unobserve(entry.target);
+                loadCardDetail(entry.target);
+            }
+        }, { rootMargin: '150px' });
+    }
+    return _cardObserver;
+}
+
+/** @param {HTMLElement} card */
+async function loadCardDetail(card) {
+    const postId = card.dataset.id;
+    if (!postId) return;
+    let post = detailCache[postId];
+    if (!post) {
+        try {
+            const res = await fetch(`/api/posts/${postId}`);
+            if (!res.ok) return;
+            post = await res.json();
+            detailCache[postId] = post;
+        } catch { return; }
+    }
+    const descEl = card.querySelector('.card-desc');
+    if (descEl) {
+        const text = htmlToText(post.body_html || '');
+        if (text) {
+            descEl.textContent = text;
+            descEl.hidden = false;
+        }
+    }
+}
+
 /**
  * Strips the file extension from the last URL path segment to get the media_id.
  * @param {string} src  e.g. "/media/soundgasm_abc.m4a"
@@ -1276,6 +1715,48 @@ function seekRelative(deltaSec) {
     if (!dur) return;
     const t = Math.max(0, Math.min(dur, wavesurfer.getCurrentTime() + deltaSec));
     wavesurfer.seekTo(t / dur);
+}
+
+/** @param {string} ts  e.g. "4:50" or "1:23:45" @returns {number} seconds */
+function tsToSeconds(ts) {
+    const parts = ts.split(':').map(Number);
+    return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : parts[0] * 60 + parts[1];
+}
+
+function seekToTimestamp(ts) {
+    if (!wavesurfer) return;
+    const dur = wavesurfer.getDuration();
+    if (!dur) return;
+    const sec = tsToSeconds(ts);
+    if (sec < dur) wavesurfer.seekTo(sec / dur);
+}
+
+function linkifyTimestamps(root) {
+    const TS_RE = /\b(\d+:\d{2}(?::\d{2})?)\b/g;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+        acceptNode: node => node.parentElement?.closest('a, button') ? NodeFilter.FILTER_SKIP : NodeFilter.FILTER_ACCEPT,
+    });
+    const nodes = [];
+    let node;
+    while ((node = walker.nextNode())) nodes.push(node);
+    for (const textNode of nodes) {
+        const text = textNode.nodeValue;
+        if (!TS_RE.test(text)) { TS_RE.lastIndex = 0; continue; }
+        TS_RE.lastIndex = 0;
+        const frag = document.createDocumentFragment();
+        let last = 0, m;
+        while ((m = TS_RE.exec(text)) !== null) {
+            if (m.index > last) frag.append(text.slice(last, m.index));
+            const match = m[0];
+            const a = el('a', { class: 'timestamp-link', href: '#', title: `Seek to ${match}` });
+            a.textContent = match;
+            a.addEventListener('click', e => { e.preventDefault(); e.stopPropagation(); seekToTimestamp(match); });
+            frag.append(a);
+            last = m.index + match.length;
+        }
+        if (last < text.length) frag.append(text.slice(last));
+        textNode.replaceWith(frag);
+    }
 }
 
 /**
@@ -1422,6 +1903,71 @@ function renderHistoryList() {
         list.append(item);
     });
     list.scrollTop = list.scrollHeight;
+}
+
+// ── Info popup ────────────────────────────────────────────────────────────
+
+function createInfoPopup() {
+    const popup = el('div', { id: 'player-info-popup' });
+    popup.hidden = true;
+    popup.addEventListener('wheel', e => {
+        if (popup.scrollHeight <= popup.clientHeight) e.preventDefault();
+    }, { passive: false });
+    return popup;
+}
+
+function toggleInfoPopup() {
+    const popup     = document.getElementById('player-info-popup');
+    const histPopup = document.getElementById('player-history-popup');
+    if (!popup) return;
+    const willShow = popup.hidden;
+    if (histPopup) histPopup.hidden = true;
+    popup.hidden = !willShow;
+    if (willShow) renderInfoPopup();
+}
+
+async function renderInfoPopup() {
+    const popup = document.getElementById('player-info-popup');
+    if (!popup) return;
+    popup.innerHTML = '';
+    const header   = el('div', { class: 'info-popup-header' });
+    const closeBtn = el('button', { class: 'info-popup-close', title: 'Close' }, '×');
+    closeBtn.addEventListener('click', toggleInfoPopup);
+    header.append(el('span', { class: 'info-popup-title' }, 'Track Info'), closeBtn);
+    popup.append(header);
+    if (!currentMediaId) {
+        popup.append(el('p', { class: 'info-popup-empty' }, 'No track loaded.'));
+        return;
+    }
+    let entry = (allMedia || {})[currentMediaId] || findMediaInPosts(currentMediaId);
+    if (!entry) {
+        try {
+            const res = await fetch(`/api/media/${encodeURIComponent(currentMediaId)}`);
+            if (res.ok) entry = await res.json();
+        } catch {}
+    }
+    if (!entry) { popup.append(el('p', { class: 'info-popup-empty' }, 'No info available.')); return; }
+    const body = el('div', { class: 'info-popup-body' });
+    const rows = [
+        ['Title',       entry.title],
+        ['Author',      entry.author],
+        ['File',        entry.filename],
+        ['Source',      entry.url],
+        ['Duration',    entry.duration  != null ? fmtTime(entry.duration)  : null],
+        ['Size',        entry.filesize  != null ? fmtSize(entry.filesize)  : null],
+        ['Uploaded',    entry.date_uploaded?.slice(0, 10)],
+        ['Downloaded',  entry.date_downloaded?.slice(0, 10)],
+        ['Description', entry.description],
+    ];
+    for (const [label, value] of rows) {
+        if (!value) continue;
+        const row     = el('div', { class: 'info-popup-row' });
+        const valueEl = el('span', { class: 'info-popup-value' });
+        valueEl.textContent = value;
+        row.append(el('span', { class: 'info-popup-label' }, label), valueEl);
+        body.append(row);
+    }
+    popup.append(body);
 }
 
 async function restoreTrackFromUrl() {

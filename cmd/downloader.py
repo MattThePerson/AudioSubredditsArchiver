@@ -7,7 +7,7 @@ from http.cookiejar import MozillaCookieJar
 from pathlib import Path
 from typing import Literal
 
-from lib import config, cookies, env, io, media, scraper
+from lib import config, cookies, io, media, scraper
 from lib.models import (
     Comment,
     DownloadEntry,
@@ -27,6 +27,15 @@ _SEP   = ' · '
 # ====================================================================================================
 # Helpers
 # ====================================================================================================
+
+def _count_comments(comments: list[Comment]) -> int:
+    total = 0
+    stack = list(comments)
+    while stack:
+        c = stack.pop()
+        total += 1
+        stack.extend(c.replies)
+    return total
 
 def _download_audio(url: str, data_dir: Path):
     """Download a single media URL directly into media/ and update media/metadata/."""
@@ -67,21 +76,22 @@ def _rebuild_posts_index(data_dir: Path):
         # post.media is populated in new-format files; reconstruct from url_to_ref for old-format files
         post_media = post.media or [url_to_ref[u] for u in post.media_urls if u in url_to_ref]
         index[post.post_id] = PostIndexEntry(
-            post_id=      post.post_id,
-            url=          post.url,
-            subreddit=    post.subreddit,
-            author=       post.author,
-            date_uploaded=post.date_uploaded,
-            title_raw=    post.title_raw,
-            flair=        post.flair,
-            media=        post_media,
-            title=        parsed.title,
-            category=     parsed.category,
-            tags=         parsed.tags,
-            date_scraped= interact.date_scraped,
-            date_added=   interact.date_added,
-            upvotes=      interact.upvotes,
-            source=       post.source,
+            post_id=        post.post_id,
+            url=            post.url,
+            subreddit=      post.subreddit,
+            author=         post.author,
+            date_uploaded=  post.date_uploaded,
+            title_raw=      post.title_raw,
+            flair=          post.flair,
+            media=          post_media,
+            title=          parsed.title,
+            category=       parsed.category,
+            tags=           parsed.tags,
+            date_scraped=   interact.date_scraped,
+            date_added=     interact.date_added,
+            upvotes=        interact.upvotes,
+            comments_count= _count_comments(interact.comments),
+            source=         post.source,
         )
         count += 1
     io.save_posts_index(index, data_dir)
@@ -170,6 +180,7 @@ def _update_interactions(post: Post, data_dir: Path, stats: dict, jar: MozillaCo
 
     if post.post_id in index:
         index[post.post_id].upvotes = post.upvotes
+        index[post.post_id].comments_count = _count_comments(comments) if comments is not None else new_comment_count
 
 def _fetch_comments(post: Post, jar: MozillaCookieJar | None, skip_comments: bool, archived: bool = False) -> list[Comment] | None:
     if skip_comments:
@@ -208,26 +219,29 @@ def _process_post(post: Post, data_dir: Path, stats: dict, now: str, index: dict
                 stats['media_failed'] += 1
                 all_ok = False
 
+    if comments:
+        media.inject_comment_media_srcs(comments, post.media)
     io.save_post(post, data_dir)
     io.save_interact(post, data_dir, comments=comments)
 
     parsed = scraper.parse_title(post.title_raw)
     index[post.post_id] = PostIndexEntry(
-        post_id=      post.post_id,
-        url=          post.url,
-        subreddit=    post.subreddit,
-        author=       post.author,
-        date_uploaded=post.date_uploaded,
-        title_raw=    post.title_raw,
-        flair=        post.flair,
-        media=        post.media,
-        title=        parsed.title,
-        category=     parsed.category,
-        tags=         parsed.tags,
-        date_scraped= now,
-        date_added=   now,
-        upvotes=      post.upvotes,
-        source=       post.source,
+        post_id=        post.post_id,
+        url=            post.url,
+        subreddit=      post.subreddit,
+        author=         post.author,
+        date_uploaded=  post.date_uploaded,
+        title_raw=      post.title_raw,
+        flair=          post.flair,
+        media=          post.media,
+        title=          parsed.title,
+        category=       parsed.category,
+        tags=           parsed.tags,
+        date_scraped=   now,
+        date_added=     now,
+        upvotes=        post.upvotes,
+        comments_count= _count_comments(comments) if comments is not None else _count_comments(io.load_interact(data_dir / 'posts' / f"{post.post_id}-interact.json").comments),
+        source=         post.source,
     )
 
     return 'ok' if all_ok else 'failed'
@@ -253,7 +267,7 @@ def _print_report(fetched: int, stats: dict, elapsed: float):
 # ====================================================================================================
 
 def _scrapePosts(posts, data_dir, jar, only_list=False, min_sleep=0.05, archived: bool = False):
-    downloads = io.load_downloads(env.DATA_DIR)
+    downloads = io.load_downloads(data_dir / "logs")
     index = io.load_posts_index(data_dir)
     now = datetime.now(tz=timezone.utc).strftime('%Y-%m-%d %H:%M:%S')
     stats = {'posts_new': 0, 'posts_updated': 0, 'posts_skipped': 0, 'no_audio': 0, 'media_ok': 0, 'media_exists': 0, 'media_failed': 0}
@@ -358,7 +372,7 @@ def main(cfg: config.Config, args: argparse.Namespace):
     t_start = time.time()
     downloads, index, stats = _scrapePosts(posts, data_dir, jar, only_list=args.only_list, archived=args.archived)
 
-    io.save_downloads(downloads, env.DATA_DIR)
+    io.save_downloads(downloads, data_dir / "logs")
     io.save_posts_index(index, data_dir)
     io.build_media_index(data_dir)
     _print_report(len(posts), stats, time.time() - t_start)

@@ -64,11 +64,21 @@ def media_entry_exists(media_id: str, data_dir: Path) -> bool:
 def save_media_entry(media_id: str, entry: MediaEntry, data_dir: Path):
     write_json(entry.model_dump(), data_dir / 'media' / 'metadata' / f"{media_id}.json")
 
+def _resolve_media_filename(media_id: str, media_dir: Path) -> str:
+    """Find the audio file for media_id by stem match; returns filename or ''."""
+    if not media_dir.is_dir():
+        return ''
+    match = next((f for f in media_dir.glob(f"{media_id}.*") if f.is_file()), None)
+    return match.name if match else ''
+
 def load_media_entry(media_id: str, data_dir: Path) -> MediaEntry | None:
     raw = read_json(data_dir / 'media' / 'metadata' / f"{media_id}.json")
     if not isinstance(raw, dict) or not raw:
         return None
-    return MediaEntry.model_validate(raw)
+    entry = MediaEntry.model_validate(raw)
+    if not entry.filename:
+        entry.filename = _resolve_media_filename(media_id, data_dir / 'media')
+    return entry
 
 def build_media_index(data_dir: Path):
     """Aggregate all media/metadata/<id>.json files into media.json."""
@@ -85,7 +95,16 @@ def load_media_index(data_dir: Path) -> dict[str, MediaEntry]:
     raw = read_json(data_dir / 'media.json')
     if not isinstance(raw, dict):
         return {}
-    return {k: MediaEntry.model_validate(v) for k, v in raw.items()}
+    media_dir = data_dir / 'media'
+    stem_map = {f.stem: f.name for f in media_dir.iterdir() if f.is_file()} \
+        if media_dir.is_dir() else {}
+    result = {}
+    for k, v in raw.items():
+        entry = MediaEntry.model_validate(v)
+        if not entry.filename:
+            entry.filename = stem_map.get(k, '')
+        result[k] = entry
+    return result
 
 def save_interact(post: Post, data_dir: Path, comments: list[Comment] | None = None):
     path = data_dir / 'posts' / f"{post.post_id}-interact.json"
